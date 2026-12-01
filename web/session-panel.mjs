@@ -71,6 +71,9 @@ import {
   trashSession,
   manageMoveSession,
 } from "../session-manage.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
 import { deleteSession } from "../archive-store.mjs";
 import {
   discoverObsidianSessions,
@@ -121,6 +124,49 @@ function summarizeDshHeader(h) {
     ...(typeof h?.eventCount === "number" ? { eventCount: h.eventCount } : {}),
     ...(typeof h?.sizeBytes === "number" ? { sizeBytes: h.sizeBytes } : {}),
   };
+}
+
+// ── /api-session/dsh-list 性能护栏（2026-12-01 真机）──────────────────────
+// 原实现对**每个** dsh 会话都 sp.open()+read() 折叠完整事件日志来取 turns/summary/title。
+// 会话日志是 zstd 压缩（session.v4.jsonl.zstd），逐个解压极贵：真机 1103 个会话 /
+// 153MB 时该路由 >10 分钟不返回 → 侧栏面板永远停在「加载中…」。
+// 现在分两路取数：
+//   * 标题 → 读 dsh 自己的投影缓存（~/.dsh/storages/session_projcache，单文件小 JSON，
+//     全量约 0.2s），不再解压事件日志；
+//   * turns/summary（需完整事件日志）→ 加**时间预算 + 条数上限**双闸，超限即返回
+//     header-only 记录（这两个字段本就只是可选展示，缺失不影响列表 / 打开 / 复制 ID）。
+const DSH_LIST_DETAIL_BUDGET_MS = Number(process.env.DSH_ACP_DLIST_DETAIL_BUDGET_MS) || 3000;
+const DSH_LIST_DETAIL_MAX = Number(process.env.DSH_ACP_DLIST_DETAIL_MAX) || 150;
+const DSH_PROJ_TITLE_DIR = join(homedir(), ".dsh", "storages", "session_projcache", "sessions");
+const DSH_PROJ_TITLE_TTL_MS = 30_000;
+const _UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const _projTitleMemo = new Map();
+
+/** 从 dsh 投影缓存读会话元数据：标题（`record.rows.title.val`）与最近提问时间
+ *  （`record.rows.sessionListMetadata.val.lastPromptAt`，回退 `identity.createdAt`）。
+ *  投影缓存由 dsh 自己维护，单个文件很小，全量读也只需百毫秒级。
+ *  结果带 30s TTL 记忆化：既避开每次刷新全量读盘，又不至于长期压住新会话的标题变化。 */
+function readProjectedSessionMeta(sessionId) {
+  const m = _UUID_RE.exec(String(sessionId || ""));
+  if (!m) return { title: "", lastPromptAt: 0 };
+  const uuid = m[0].toLowerCase();
+  const now = Date.now();
+  const hit = _projTitleMemo.get(uuid);
+  if (hit && (now - hit.t) < DSH_PROJ_TITLE_TTL_MS) return hit.v;
+  const meta = { title: "", lastPromptAt: 0 };
+  try {
+    const raw = readFileSync(join(DSH_PROJ_TITLE_DIR, `session-${uuid}.json`), "utf8");
+    const rec = JSON.parse(raw)?.record || {};
+    const rows = rec.rows || {};
+    const title = rows.title?.val;
+    if (typeof title === "string") meta.title = title;
+    const lpa = rows.sessionListMetadata?.val?.lastPromptAt;
+    const created = rec.identity?.createdAt;
+    if (typeof lpa === "number" && lpa > 0) meta.lastPromptAt = lpa;
+    else if (typeof created === "number" && created > 0) meta.lastPromptAt = created;
+  } catch { /* 无缓存 / 坏 JSON：空元数据，不阻塞 */ }
+  _projTitleMemo.set(uuid, { v: meta, t: now });
+  return meta;
 }
 
 /** 读 dsh 原生会话的「对话轮数 + 概要」，用于「会话」合并列表展示（有则显、无则占位）。
@@ -467,9 +513,36 @@ export function registerSessionPanelRoutes(ctx, ws) {
         for (const h of (Array.isArray(headers) ? headers : [])) {
           const rec = summarizeDshHeader(h);
           if (!rec) continue;
-          // 补对话轮数 + 概要 + 标题（供「会话」合并列表展示；读取失败保留已有字段）。
-          // 标题回填：仅当 header.title 为空时才用事件 fold 出来的标题，避免覆盖 dsh 原生
-          // 已写入 header 的标题（极少数路径会写）。
+          const src = (h && typeof h === "object" && h.header && typeof h.header === "object") ? h.header : h;
+          // 标题 + 真实时间：优先 header；header 没有则读投影缓存（毫秒级，全量可接受）。
+          // ⚠️ dsh 0.2.2-rc.5 的 sp.list() 多数 header **不带** updatedAt，而
+          // summarizeDshHeader 会回退成 `Date.now()`——那会让所有老会话显示
+          // 「更新时间=现在」，排序也会把老会话顶到最前。这里按
+          //   updatedAt/updated → 投影缓存 lastPromptAt → header.createdAt
+          // 依次取「最可信的真实时间」；一个都拿不到就置 0（排到最后），
+          // 绝不虚构「现在」。口径与 dsh 左侧侧栏一致（它也按最近提问排序）。
+          const meta = readProjectedSessionMeta(rec.sessionId);
+          if (!rec.title && meta.title) rec.title = meta.title;
+          let t = 0;
+          if (typeof src?.updatedAt === "number") t = src.updatedAt;
+          if (typeof src?.updated === "number") t = Math.max(t, src.updated);
+          if (meta.lastPromptAt) t = Math.max(t, meta.lastPromptAt);
+          if (!t && typeof src?.createdAt === "number") t = src.createdAt;
+          rec.updatedAt = t;
+          sessions.push(rec);
+        }
+        // 最近优先（面板与左侧侧栏同序），同时保证下面的「详细补全预算」花在最新会话上。
+        sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        // turns/summary：需折叠完整事件日志（zstd 解压），受时间预算 + 条数上限双闸约束；
+        // 超限的会话返回 header-only 记录（字段可选，不影响列表 / 打开 / 复制 ID）。
+        const detailStart = Date.now();
+        let detailUsed = 0;
+        for (const rec of sessions) {
+          const withinBudget =
+            detailUsed < DSH_LIST_DETAIL_MAX &&
+            (Date.now() - detailStart) < DSH_LIST_DETAIL_BUDGET_MS;
+          if (!withinBudget) break;
+          detailUsed++;
           try {
             const detail = await summarizeDshSessionDetail(sp, rec.sessionId);
             if (detail && typeof detail.turns === "number") rec.turns = detail.turns;
@@ -478,7 +551,6 @@ export function registerSessionPanelRoutes(ctx, ws) {
               rec.title = detail.title;
             }
           } catch { /* 忽略 */ }
-          sessions.push(rec);
         }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, sessions }));
