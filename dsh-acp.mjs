@@ -1366,12 +1366,11 @@ function createAgent() {
           // so the client's stop click resolves with the stopReason ACP defines
           // for it rather than a fake failure message.
           if (turnSignal.aborted) {
-            // Archive what the user sees (single archive point is skipped by
-            // this return): the user turn always, the partial reply when any.
-            try { recordMessage(session.id, "user", promptText); } catch { /* best-effort */ }
-            try {
-              if (proxyAssistantText) recordMessage(session.id, "assistant", proxyAssistantText);
-            } catch { /* best-effort */ }
+            // 取消轮**不在此归档**：本 return 位于 try 内，返回时 finally 仍会
+            // 执行，而 finally 才是单一归档点（user + assistant 一次写全；
+            // assistant 取 `proxyErrorText ?? proxyAssistantText`，部分回复照样落盘）。
+            // E2 修复：上一版误以为该 return 会跳过 finally，在此又写了一遍
+            // ⇒ 每个被取消的轮次落 2 条 user + 2 条 assistant，会话历史被污染。
             return { stopReason: "cancelled", usage: { totalTokens: 0, inputTokens: 0, outputTokens: 0 } };
           }
           // t48: 只**记录**错误文本，不再在此归档（归档统一挪到 finally）。
