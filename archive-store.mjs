@@ -86,8 +86,8 @@ export function encodeWorkspace(cwd) {
  * 成单个 `-`，其余不安全码元用 `~XXXX`（大写十六进制）转义，故可逆；
  * 长度上限 251。
  *
- *   /Users/<name>/文档/.../项目-dsh-acp
- *     -> --Users-<name>-~6587~6863-zyqWiki-Zyq-~5DE5~4F5C~6587~4EF6-dsh-acp--
+ *   /Users/example/文档/示例库/演示项目
+ *     -> --Users-example-~6587~6863-~793A~4F8B~5E93-~6F14~793A~9879~76EE--
  *
  * 本函数是 dsh 原生实现的**逐字镜像**（口径见
  * docs/实施计划/0.4.2-…-实施计划.md §二 W1「关键可行性实测」）。

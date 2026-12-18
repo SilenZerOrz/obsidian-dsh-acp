@@ -42,7 +42,7 @@ import {
   QWEN_REAL_PROVIDER,
   qwenRealConfig,
   qwenRealEnabled,
-} from "./fixtures/qwen-shenke-adapter.mjs";
+} from "./fixtures/qwen-local-adapter.mjs";
 
 const REAL_ENABLED = qwenRealEnabled();
 

@@ -23,7 +23,7 @@ import {
   QWEN_REAL_PROVIDER,
   qwenRealConfig,
   qwenRealEnabled,
-} from "./fixtures/qwen-shenke-adapter.mjs";
+} from "./fixtures/qwen-local-adapter.mjs";
 
 const REAL_ENABLED = qwenRealEnabled();
 const TIMEOUT_MS = Number(process.env.DSH_ACP_REAL_LLM_TIMEOUT ?? 60_000);

@@ -47,8 +47,10 @@
 
 - **取消路径重复归档（卡 `-112` / 需求 R148）**：`cancel()` 之后的归档收敛到 `finally`
   唯一归档点，消除同一次取消被写两遍归档（与列表里出现重复条目）的窗口。
-- **`nativeProjectKey` 口径脱敏（发版 §H3）**：随包注释与 `test/r134` 里的真实家目录
-  路径换成 `<name>` / `/Users/example`，产物与仓库内不再出现 `/Users/<本机用户名>`。
+- **公开面脱敏（发版 §H3 / §A12）**：随包注释与 `test/r134` 里的真实 vault 路径换成中性
+  示例（`/home/example/文档/示例库/演示项目`）；`test/fixtures` 的适配器文件名与
+  provider id 去掉供应商名（`qwen-local-adapter.mjs` / `qwen-local`）。跟踪面
+  `/Users/`、本机用户名、vault 名、供应商名命中均为 0。
 - **迁移脚本幂等契约（A6 / 卡 `-101`）**：`migrate-archive-to-dsh-native.mjs`
   的目标已存在时比对解压明文，一致才 `skip`，不一致落 `diff` 且不覆盖（原先只看
   `existsSync`，半截文件会被当成已完成）。

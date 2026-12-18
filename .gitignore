@@ -49,7 +49,7 @@ test/*
 # 后续 ! 规则无法穿透（git 规则：不能重新包含其父目录已被排除的文件）。
 !test/fixtures
 !test/fixtures/headless-tool-call-sample.jsonl
-!test/fixtures/qwen-shenke-adapter.mjs
+!test/fixtures/qwen-local-adapter.mjs
 !test/fixtures/spike-bootstrap.mjs
 !test/fixtures/spike-llm-stub.mjs
 !test/fixtures/spike-stream.mjs

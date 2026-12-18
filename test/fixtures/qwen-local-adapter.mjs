@@ -1,4 +1,4 @@
-// test/fixtures/qwen-shenke-adapter.mjs — REAL OpenAI-compatible LlmAdapter for #96.
+// test/fixtures/qwen-local-adapter.mjs — REAL OpenAI-compatible LlmAdapter for #96.
 //
 // ⚠️ 复用者注意（G-N6c）：本适配器的端点、模型名与密钥**全部来自你本机 dsh 配置**
 //   （见同目录 `local-llm-config.mjs` 的解析规则；env `DSH_ACP_REAL_LLM_*` 优先级最高）。
@@ -27,7 +27,7 @@
 //      The apiKeyEnv NAME comes from that file; the key VALUE comes from env.
 //   3. neither ⇒ returns undefined ⇒ callers skip (qwenRealEnabled() is false).
 //
-// Provider id "qwen-shenke" is a test-local route (like stub), registered on
+// Provider id "qwen-local" is a test-local route (like stub), registered on
 // the booted ctx via ctx.llm.registerAdapter before apply()/long-runtime use it.
 
 import { loadDshLlm } from "./resolve-dsh-llm.mjs";
@@ -35,7 +35,7 @@ import { readLocalLlmConfig } from "./local-llm-config.mjs";
 
 const { LlmAdapter } = await loadDshLlm();
 
-export const QWEN_REAL_PROVIDER = "qwen-shenke";
+export const QWEN_REAL_PROVIDER = "qwen-local";
 
 /**
  * Resolve provider config: env override → local dsh profile config → undefined.
