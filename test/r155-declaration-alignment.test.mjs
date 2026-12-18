@@ -89,9 +89,10 @@ test("R155-⑥: package-lock 根条目镜像 peer / engines（npm ci 的 canonic
   assert.equal(String(LOCK_ROOT.peerDependenciesMeta?.["@deepseek-ai/dsh-client-locale"]?.optional), "true");
 });
 
-test("R155-⑦: version 字段未被本卡改动（0.4.3 裁决未回 → 保持 0.4.2）", () => {
-  // 本卡硬边界：version bump 与否取决于用户裁决（假设 1），未裁决前不许自行改。
-  assert.equal(PKG.version, "0.4.2", "若版本已裁决，请由发版卡改这里并更新本断言");
+test("R155-⑦: version 已由发版卡裁决并 bump 到 0.4.3（断言随发版同步）", () => {
+  // 原硬边界是「未裁决前不许自行改」；0.4.3 已裁决，bump 由发版提交执行，
+  // 本断言随之更新，仍用于钉住「版本号只在发版卡改动」这条纪律。
+  assert.equal(PKG.version, "0.4.3", "版本号只在发版卡改动；改了 0.4.3 就同步这里");
 });
 
 test("R155-⑧: zod4-only 环境不误报 ZOD_MISSING（doctor 判定与版本无关）", async () => {

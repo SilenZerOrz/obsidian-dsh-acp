@@ -164,12 +164,12 @@ test("归档：DSH_ACP_ARCHIVE_IN_MAIN=0 回退到私有根（决策 B：保留�
 });
 
 test("归档：nativeProjectKey 与 dsh 原生 projectKey 口径一致（~XXXX 转义，可逆）", () => {
-  // 真机读数（ls ~/.dsh/sessions/）：
-  //   --Users-jlwl-~6587~6863-zyqWiki-Zyq-~5DE5~4F5C~6587~4EF6-~9879~76EE-dsh-acp--
-  const key = archiveStore.nativeProjectKey("/Users/jlwl/文档/zyqWiki/Zyq/工作文件/项目-dsh-acp");
-  assert.equal(key, "--Users-jlwl-~6587~6863-zyqWiki-Zyq-~5DE5~4F5C~6587~4EF6-~9879~76EE-dsh-acp--");
+  // 真机读数（ls ~/.dsh/sessions/；用户名已脱敏为 <name>）：
+  //   --Users-<name>-~6587~6863-zyqWiki-Zyq-~5DE5~4F5C~6587~4EF6-~9879~76EE-dsh-acp--
+  const key = archiveStore.nativeProjectKey("/Users/example/文档/zyqWiki/Zyq/工作文件/项目-dsh-acp");
+  assert.equal(key, "--Users-example-~6587~6863-zyqWiki-Zyq-~5DE5~4F5C~6587~4EF6-~9879~76EE-dsh-acp--");
   // 旧的有损方案会把非字母数字全替换成 '-'，两者**不是**同一个命名空间。
-  assert.notEqual(archiveStore.encodeWorkspace("/Users/jlwl/文档/x"), key);
+  assert.notEqual(archiveStore.encodeWorkspace("/Users/example/文档/x"), key);
 });
 
 test("归档：写出 .zstd 且被 zlib.zstdDecompressSync 解回逐字节相同", () => {

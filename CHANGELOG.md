@@ -1,10 +1,9 @@
 # Changelog
 
-## 0.4.3
+## 0.4.3 (2026-12-18)
 
-> **未发布**。版本号以 `package.json` 的 `version` 为准（截至本条目写入时仍是
-> `0.4.2`；bump 属发版 checklist 的 A9 步，不在本批改动内）。
-> 本批 = 0.4.3 A/B 两组卡（`obsidian-dsh-acp-96…-108`）的落地改动。
+> 本批 = 0.4.3 全部卡（`obsidian-dsh-acp-96…-113`）。
+> `package.json#version` 已 bump 到 `0.4.3`（发版 checklist §A9），发布提交见 tag `v0.4.3`。
 
 ### Added
 
@@ -46,6 +45,10 @@
 
 ### Fixed
 
+- **取消路径重复归档（卡 `-112` / 需求 R148）**：`cancel()` 之后的归档收敛到 `finally`
+  唯一归档点，消除同一次取消被写两遍归档（与列表里出现重复条目）的窗口。
+- **`nativeProjectKey` 口径脱敏（发版 §H3）**：随包注释与 `test/r134` 里的真实家目录
+  路径换成 `<name>` / `/Users/example`，产物与仓库内不再出现 `/Users/<本机用户名>`。
 - **迁移脚本幂等契约（A6 / 卡 `-101`）**：`migrate-archive-to-dsh-native.mjs`
   的目标已存在时比对解压明文，一致才 `skip`，不一致落 `diff` 且不覆盖（原先只看
   `existsSync`，半截文件会被当成已完成）。
@@ -56,8 +59,8 @@
 
 ### Docs
 
-- **版本号口径**：批次号 `0.4.3` 是用户裁决的批次名；`package.json#version` **本批
-  未改**，bump 属发版 checklist §A9。
+- **版本号口径**：批次号 `0.4.3` 是用户裁决的批次名；`package.json#version` 已在
+  本批发版提交内 bump 到 `0.4.3`。
 - 三语 README：新增 `dsh version support` 段（值与 `package.json` 同源），
   「环境要求」与 `nodePath` 说明抬到 `^24.22.3 || >=26.13.1`；
   「已知限制」补两条能力边界 —— **dsh 0.3.0+ 不再支持按 session-id 续跑 GUI 会话**
@@ -70,8 +73,11 @@
 - `engines.dsh` 保持 `>=0.1.6-alpha.1` **不加下界以外的约束**：预发布宿主是否被
   DSH 自身激活闸放行，属宿主侧 semver 判定（是否带 `includePrerelease` 未证实），
   本仓只声明区间。
-- 发布门禁读数（本批改动落地时）：`test:unit` **578 pass / 0 fail**；
-  新增入库测试 `test/r150`/`r151`/`r152`/`r153`/`r155`/`r158`/`r159` 各自全绿。
+- 发布门禁读数（发版提交前实测）：`test:unit` **588 pass / 0 fail / 0 skip**；
+  `test:officials` **27 pass / 9 skip / cancelled 0**；`test:protocol` 与
+  `test:long` 均 `ALL FEATURE CHECKS PASSED`；全量 `node --test test/*.test.mjs`
+  **840 pass / 17 skip / 0 fail**。新增入库测试 `test/r150`/`r151`/`r152`/`r153`/
+  `r155`/`r158`/`r159` 各自全绿。
 
 ## 0.4.2 (2026-11-17)
 
