@@ -30,17 +30,74 @@
 // 2026-09-17 S6 fix：cordis logger 在某些 profile 不接 stdout（只有内部 buffer），
 // 实测 dsh-cost-meter 用 console.log 才能看见 [dsh-cost-meter] 已加载。
 // 给 dsh-acp 加 console.log 双写兜底，避免排查时以为 plugin 没加载 / runtime 没生效。
-import { appendFileSync } from "node:fs";
+//
+// D11（0.4.3 A6）：双写文件**不再无条件**落到一个固定的全局可写目录。
+//   - 开关：`DSH_ACP_DEBUG=1`（未设 = 不写文件；`0/false/no/off` 等同关闭）。
+//   - 路径：`<DSH_ACP_LOG_DIR>/dsh-acp-debug.log`，未设 `DSH_ACP_LOG_DIR` 时
+//     落在 `<DSH_HOME>/logs/`（`DSH_HOME` 未设 = `~/.dsh`）。
+//   - 轮转：复用 dsh-acp.mjs 的口径 —— `DSH_ACP_LOG_MAX_BYTES`（默认 5MB）/
+//     `DSH_ACP_LOG_KEEP`（默认 2），超限后 `.1 .2 …` 滚动，永不无限增长。
+//   - 打开时带 `O_NOFOLLOW`（平台支持时）：拒绝跟随符号链接，避免被预置链接
+//     诱导写任意文件。目录以 0600 文件创建，仅本用户可读。
+// 兼容说明：仍要看旧固定路径的运维，可显式 `DSH_ACP_DEBUG=1 DSH_ACP_LOG_DIR=/tmp`；
+// 默认不再产生任何全局可写路径下的文件。
+import { closeSync, constants as fsConstants, mkdirSync, openSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+
+const DEBUG_TRUTHY = /^(1|true|yes|on)$/i;
+const _debugEnabled = DEBUG_TRUTHY.test(String(process.env.DSH_ACP_DEBUG ?? "").trim());
+const _debugLogDir = (() => {
+	const explicit = String(process.env.DSH_ACP_LOG_DIR ?? "").trim();
+	if (explicit) return explicit;
+	const dshHome = String(process.env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
+	return join(dshHome, "logs");
+})();
+const _debugLogPath = _debugEnabled ? join(_debugLogDir, "dsh-acp-debug.log") : null;
+const _debugLogMaxBytes = (() => {
+	const n = Number(process.env.DSH_ACP_LOG_MAX_BYTES);
+	return Number.isFinite(n) && n > 0 ? n : 5 * 1024 * 1024;
+})();
+const _debugLogKeep = (() => {
+	const n = Number(process.env.DSH_ACP_LOG_KEEP);
+	return Number.isInteger(n) && n >= 0 ? n : 2;
+})();
+
+/** 超限轮转：`.1 .2 …` 逐位后移，超过 KEEP 的丢弃（与 dsh-acp.mjs 同口径）。 */
+function _rotateDebugLog() {
+	let size = 0;
+	try { size = statSync(_debugLogPath).size; } catch { return; } // 尚无文件
+	if (size < _debugLogMaxBytes) return;
+	for (let i = _debugLogKeep; i >= 1; i--) {
+		try { renameSync(`${_debugLogPath}.${i}`, `${_debugLogPath}.${i + 1}`); } catch { /* 空位 */ }
+	}
+	try { renameSync(_debugLogPath, `${_debugLogPath}.1`); } catch {}
+	try { rmSync(`${_debugLogPath}.${_debugLogKeep + 1}`, { force: true }); } catch {}
+}
+
+/**
+ * 追加一行到调试日志（仅在 `DSH_ACP_DEBUG=1` 时生效）。
+ * `O_NOFOLLOW` 在支持的平台拒绝符号链接；文件以 0600 创建。
+ */
+function _appendDebugLog(text) {
+	if (!_debugLogPath) return;
+	try {
+		mkdirSync(_debugLogDir, { recursive: true, mode: 0o700 });
+		_rotateDebugLog();
+		const flags = fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0);
+		const fd = openSync(_debugLogPath, flags, 0o600);
+		try { writeSync(fd, text); } finally { closeSync(fd); }
+	} catch { /* 诊断写入永远不得影响主流程 */ }
+}
+
 const _acpLog = (level, msg) => {
 	const line = `[dsh-acp] ${msg}`;
 	// eslint-disable-next-line no-console
 	if (level === "error") console.error(line);
 	else if (level === "warn") console.warn(line);
 	else console.log(line);
-	// S6 debug：写到独立文件，绕过任何 stdout 屏蔽问题
-	try {
-		appendFileSync("/tmp/dsh-acp-debug.log", `${new Date().toISOString()} [${level}] ${line}\n`);
-	} catch {}
+	// S6 debug：写到独立文件，绕过任何 stdout 屏蔽问题（D11：受开关控制 + 轮转）
+	_appendDebugLog(`${new Date().toISOString()} [${level}] ${line}\n`);
 };
 // 模块顶层自检：apply() 都不跑，至少知道 module 被 require 了
 _acpLog("info", "module TOP-LEVEL loaded (file=index.mjs pid=" + process.pid + " ppid=" + process.ppid + ")");
@@ -84,6 +141,13 @@ export class DshAcpService extends Service {
 		this._restartTimer = null;
 		this._longRt = null;
 		this._longReady = false; // [H1 / G1b-5] long runtime 就绪标志（跨作用域，供 trigger 闸）
+		// D5：boot 兜底定时器的句柄（3s 无条件兜底 + 5s 老路径兜底 + 轮询 interval）。
+		// stop() 必须逐个 clear —— 否则 dispose 之后它们仍会调 trigger() → start() → spawn。
+		this._bootTimers = new Set();
+		this._bootTimer = null; // 3s 无条件兜底句柄（_bootTimers 里的主定时器，便于直接查看）
+		// D5：spawn 的注入缝（默认 node:child_process::spawn）。单测用 stub 计数，
+		// 不依赖真宿主就能复跑「stop() 后不再 spawn」的时序。
+		this._spawnImpl = internal.spawnImpl ?? spawn;
 		// U3（2026-11-03）：官方桥启用策略与「挂载结果」在 apply() 里于构造前解析好，
 		// 经 internal 注入 —— trigger() 定义在类作用域、看不到 apply() 的局部变量，
 		// 若直接引用 apply() 的 const 会在 boot 触发时抛 ReferenceError（node --check 查不出）。
@@ -115,6 +179,13 @@ export class DshAcpService extends Service {
 			// 老路径 app/ready + 5s setTimeout 兜底，确保 0.1.5-rc.x 也 work。
 			let _bootTriggered = false;
 			const trigger = async (reason) => {
+				// D5：dispose/stop 之后到达的兜底触发一律作废。定时器句柄虽已在
+				// stop() 里清理，但 loader.await() / app/ready 等回调不经过定时器，
+				// 它们同样可能晚于 dispose 触发 —— 这里是最后一道闸。
+				if (this._stopped) {
+					_acpLog("info", `boot trigger ignored after stop（trigger=${reason}）`);
+					return;
+				}
 				if (_bootTriggered) return;
 				// [H1 / G1b-5] long 已就绪则跳过整条 spawn 兜底（不 spawn、不与 long 双起）。
 				if (this._longReady) {
@@ -168,6 +239,11 @@ export class DshAcpService extends Service {
 				// 2026-11-15. Skip the legacy hooks in official mode; the official
 				// bridge translates `approval/request` into `session/request_permission`
 				// itself (dsh-acp/lib/index.js:1093).
+				// D5：await 官方桥挂载结果最长 2s，期间可能已 dispose —— 再判一次。
+				if (this._stopped) {
+					_acpLog("info", `boot aborted after stop (trigger=${reason})`);
+					return;
+				}
 				const boot = useLong ? this.startLong({ registerAgentHooks: !officialActive }) : this.start();
 				boot
 					.then((rt) => {
@@ -187,6 +263,31 @@ export class DshAcpService extends Service {
 						_acpLog("error", String(err));
 						this.ctx?.logger?.error?.(String(err));
 					});
+			};
+
+			// R158（C7 / cordis 4.2）：app/ready 兜底监听器的注册与护栏。
+			//   4.0/4.1 的 `emit()` 在**第一个同步 throw** 处中断整次分发；4.2 改成
+			//   「跑完全部监听器，再把同步 throw 聚合成 AggregateError」。两种语义下
+			//   本插件都应满足同一组性质：
+			//     ① 自己的监听器同步不抛、也不把异步拒绝漏成 unhandledRejection
+			//        （4.2 会把返回的 promise 拒绝记进 listener 的 logger；4.0/4.1 不会，
+			//         直接变成进程级 unhandledRejection）—— 所以这里显式 catch。
+			//     ② `prepend: true`：让兜底先于宿主既有 app/ready 监听器执行。
+			//        4.2 无论如何都会跑到我们；4.0/4.1 里若宿主的监听器先抛，整次
+			//        emit 就断了，我们的 boot 触发权会丢 —— prepend 是旧版唯一的保证。
+			//        trigger 自身幂等（`_bootTriggered`），提前执行不会改变语义。
+			const registerAppReadyFallback = (reason) => {
+				ctx.on("app/ready", () => {
+					try {
+						const pending = trigger(reason);
+						if (pending && typeof pending.then === "function") {
+							pending.catch((e) => _acpLog("error", `app/ready trigger rejected: ${e?.message ?? String(e)}`));
+						}
+					} catch (e) {
+						// 4.2 会聚合；4.0/4.1 会中断他人 —— 两种都不该由我们引起。
+						_acpLog("error", `app/ready listener threw: ${e?.message ?? String(e)}`);
+					}
+				}, { prepend: true });
 			};
 
 			const tryLoaderAwait = (attempt = 0) => {
@@ -211,29 +312,50 @@ export class DshAcpService extends Service {
 						// 兜底：轮询 + 老路径
 						let polls = 0;
 						const poll = setInterval(() => {
+							// D5：stop() 已清掉的 interval 若还跑到这里（竞态），直接退出。
+							if (this._stopped) { clearInterval(poll); return; }
 							polls += 1;
-							if (tryLoaderAwait(polls)) clearInterval(poll);
-							else if (polls > 20) { clearInterval(poll); _acpLog("warn", "polling exhausted after 20 tries; using setTimeout fallback"); }
+							if (tryLoaderAwait(polls)) { clearInterval(poll); this._bootTimers.delete(poll); }
+							else if (polls > 20) { clearInterval(poll); this._bootTimers.delete(poll); _acpLog("warn", "polling exhausted after 20 tries; using setTimeout fallback"); }
 						}, 250);
-						ctx.on("app/ready", () => trigger("legacy app/ready event"));
-						setTimeout(() => trigger("setTimeout 5s hard fallback"), 5000);
+						this.trackBootTimer(poll);
+						registerAppReadyFallback("legacy app/ready event");
+						this.trackBootTimer(setTimeout(() => trigger("setTimeout 5s hard fallback"), 5000));
 					}
 				});
 			} else {
 				// 无 inject — 老路径
-				ctx.on("app/ready", () => trigger("legacy app/ready event (no inject)"));
-				setTimeout(() => trigger("setTimeout 5s (no inject)"), 5000);
+				registerAppReadyFallback("legacy app/ready event (no inject)");
+				this.trackBootTimer(setTimeout(() => trigger("setTimeout 5s (no inject)"), 5000));
 			}
 
 			// S6 fix 兜底：3s setTimeout 总是触发，不依赖任何 event / service 是否 ready。
 			// dsh 0.1.6-alpha.1 + cordis-plugin-loader 时序不确定（ctx.inject 回调可能
 			// 永远不触发），但 dsh web 整体 boot 后 3s 内一定可以 spawn 子进程。
 			// S4 测试验证：在 dsh web 起来后 3s 触发 trigger，能成功 spawn dsh-acp.mjs。
-			setTimeout(() => trigger("setTimeout 3s unconditional fallback"), 3000);
+			// D5：句柄进 _bootTimers，stop() 会清掉（原来是裸 setTimeout，清不了）。
+			this._bootTimer = this.trackBootTimer(
+				setTimeout(() => trigger("setTimeout 3s unconditional fallback"), 3000),
+			);
 		}
 
 		// Tie adapter shutdown to the owning fiber's disposal.
-		ctx.on("dispose", () => this.stop());
+		//
+		// R158（C7 / cordis 4.2）：原来这里是 `ctx.on("dispose", () => this.stop())`，
+		// 但 cordis **从不 emit `"dispose"` 事件**（4.0.2 / 4.1.0 / 4.2.0 实测一致：
+		// `fiber.dispose()` 只发 `internal/status`）。也就是说那条监听器在三个版本上
+		// 都不会被调用 —— `stop()` 实际只靠别处/人工调用。上游 `@deepseek-ai/dsh-acp`
+		// 的 teardown 用的是 `ctx.effect()`（`lib/index.js:1328`），这里对齐它：
+		//   · 注册即「本 fiber 拥有」，fiber unload 时按后进先出执行撤销函数；
+		//   · 4.2 起 emit 聚合错误的改变与「中途注销」时序都碰不到 effect 链；
+		//   · `stop()` 幂等（`_stopped` 置位 + `?.` 守卫），重复触发无害。
+		// 兼容：cordis 之外的 stub ctx（单测里偶有）没有 effect 时退回旧写法，
+		// 但那只是尽力而为 —— 真宿主一律走 effect。
+		if (typeof ctx.effect === "function") {
+			ctx.effect(() => () => this.stop(), "dsh-acp.teardown");
+		} else {
+			ctx.on("dispose", () => this.stop());
+		}
 	}
 
 	/** Absolute path to the standalone ACP adapter (dsh-acp.mjs). */
@@ -251,6 +373,12 @@ export class DshAcpService extends Service {
 	 * ctx directly. For long mode, the caller should use `startLong()` instead.
 	 */
 	async start() {
+		// D5：dispose/stop 之后绝不再 spawn。原来只判 `this.process`，而 stop()
+		// 已把它置 null ⇒ 兜底定时器晚到时会真的起一个孤儿适配器。
+		if (this._stopped) {
+			_acpLog("warn", "start() ignored: service already stopped (no spawn)");
+			return null;
+		}
 		if (this.process) return this.process;
 		// A scheduled restart that hasn't fired yet is superseded by a manual start.
 		this.clearRestartTimer();
@@ -263,15 +391,16 @@ export class DshAcpService extends Service {
 			(process.env.DSH_HOME ? `${process.env.DSH_HOME}/bin/dsh` : undefined) ??
 			"dsh";
 
-		const child = spawn(process.execPath, [this.adapterPath()], {
+		const child = this._spawnImpl(process.execPath, [this.adapterPath()], {
 			stdio: ["pipe", "pipe", "pipe"],
 			env: {
 				...process.env,
 				DSH_BIN: dshBin,
 				DSH_PROFILE: this.config.profile ?? process.env.DSH_PROFILE ?? "headless",
-				// Tell the child which runtime mode to use (it reads
-				// DSH_ACP_RUNTIME_MODE via lib/runtime-switch.mjs).
-				DSH_ACP_RUNTIME_MODE: this.config.runtime?.mode === "long" ? "spawn" : "spawn",
+				// 子进程恒定 spawn：走到 start() 就是「要起子进程」这条路，long 由
+				// 父进程承载（startLong()），不靠 env 转述。子进程读
+				// DSH_ACP_RUNTIME_MODE（lib/runtime-switch.mjs），这里写成字面量。
+				DSH_ACP_RUNTIME_MODE: "spawn",
 				DSH_ACP_SPAWN_FALLBACK: this.config.runtime?.spawnFallback === false ? "false" : "true",
 				DSH_ACP_PERMISSION_MODE: this.config.permission?.mode ?? "default",
 				// Phase B: timeoutMs is deprecated — only forward when the
@@ -352,10 +481,34 @@ export class DshAcpService extends Service {
 		}
 	}
 
+	/**
+	 * D5：把已调度的 boot 兜底定时器登记进 `_bootTimers`，返回原句柄。
+	 * 保持调用点仍是直白的 `setTimeout(() => trigger(...), N)`，只多一层句柄登记 ——
+	 * 这样 grep 定时器调用点不会因为修复而失明。已触发的句柄再 clear 一次无害。
+	 * @param {any} handle - setTimeout / setInterval 的返回值
+	 */
+	trackBootTimer(handle) {
+		this._bootTimers.add(handle);
+		return handle;
+	}
+
+	/** D5：清理全部尚未触发的 boot 兜底定时器。 */
+	clearBootTimers() {
+		for (const handle of this._bootTimers) {
+			clearTimeout(handle);
+			clearInterval(handle);
+		}
+		this._bootTimers.clear();
+		this._bootTimer = null; // 3s 主兜底句柄同步失效
+	}
+
 	/** Stop the adapter if it is running. */
 	async stop() {
 		this._stopped = true;
 		this.clearRestartTimer();
+		// D5：3s/5s 兜底与轮询 interval 都在这里清 —— 否则 dispose 后它们仍会
+		// trigger() → spawn 出孤儿 dsh-acp.mjs（两个进程同时写 ~/.dsh-acp 索引）。
+		this.clearBootTimers();
 		this.abortController?.abort();
 		if (this.process) {
 			this.process.kill("SIGTERM");
@@ -445,10 +598,11 @@ export const Config = z.object({
  */
 export function apply(ctx, config) {
 	// Register the service (constructor calls super(ctx, 'dsh.acp')).
-	// Lifecycle cleanup lives entirely in the constructor's
-	// `ctx.on("dispose", () => this.stop())` — no separate listener here, so
-	// dispose ordering can never null t. process before stop() can SIGTERM it
-	// (REQ-06).
+	// Lifecycle cleanup lives entirely in the constructor's fiber effect
+	// (`ctx.effect(() => () => this.stop(), "dsh-acp.teardown")`, R158) — no
+	// separate listener here, so dispose ordering can never null t.process
+	// before stop() can SIGTERM it (REQ-06). Do NOT reintroduce
+	// `ctx.on("dispose", ...)`: cordis never emits that event.
 	_acpLog("info", `plugin loaded (config=${JSON.stringify({ profile: config.profile, enableWebPanel: config.enableWebPanel, runtime: config.runtime, permission: config.permission })})`);
 
 	// 2026-09-17 S6 回滚：恢复 `new DshAcpService(ctx, config)` 正常路径。

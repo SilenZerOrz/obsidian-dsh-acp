@@ -11,7 +11,10 @@
 //  2. **`--apply` 才写盘**，且**只 copy 不 move**：旧目录**必须仍在**。
 //     写完打印「旧目录仍在」的核验读数。
 //  3. **不删任何东西**。本工具没有删除路径（源码里没有 rmSync / unlink）。
-//  4. **幂等**：目标已存在且内容一致 ⇒ 跳过（记为 `skip`）。
+//  4. **幂等**：目标已存在且**解压明文与本次将写入的内容一致** ⇒ 跳过
+//     （`action:"skip"`，`reason:"identical"`）。目标存在但内容不一致
+//     （上次 `--apply` 被打断、目标被截断、或目标来自旧写侧）⇒
+//     `action:"diff"`，只在报告里列出，**绝不自动覆盖**。
 //
 // ── 迁移内容 ──────────────────────────────────────────────
 //
@@ -42,6 +45,7 @@
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { homedir } from "node:os";
+import { readArchivePlaintext } from "../archive-store.mjs";
 
 const LEGACY_ROOT_NAME = "dsh-acp-archives";
 const NATIVE_ROOT_NAME = "sessions";
@@ -298,6 +302,30 @@ function upgradeEventLine(line) {
   return JSON.stringify(out);
 }
 
+/**
+ * 把一份旧归档（未压缩 v0 JSONL）编译成**目标文件字节 + 明文**。
+ *
+ * 计划阶段与写盘阶段共用同一份逻辑：计划阶段用 `plaintext` 与目标现有
+ * 内容比对（D10 幂等契约），写盘阶段直接落 `buffers`。两者若各写一份，
+ * 就会重演「契约说内容一致、实现只看存在」的老问题。
+ *
+ * @returns {{buffers: Buffer[], plaintext: string}}
+ */
+function buildTargetBytes(sourcePath, cwd) {
+  const raw = readFileSync(sourcePath, "utf8");
+  const lines = raw.split("\n").filter(Boolean);
+  const header = JSON.parse(lines[0]);
+  const upgradedHeader = upgradeHeader(header, cwd);
+  const eventLines = lines.slice(1).map((l) => {
+    try { return upgradeEventLine(l); } catch { return l; }
+  });
+  const headerLine = `${JSON.stringify(upgradedHeader)}\n`;
+  const bodyText = eventLines.map((l) => `${l}\n`).join("");
+  // 头帧 + 事件帧（两个独立可解码 frame，与原生 materialize() 同构）。
+  const buffers = [compressZstdFrame(headerLine), compressZstdFrame(bodyText)];
+  return { buffers, plaintext: headerLine + bodyText };
+}
+
 // ---- 主流程 ----------------------------------------------------------------
 
 const legacy = listLegacyArchives();
@@ -325,8 +353,34 @@ for (const item of legacy) {
   const targetLog = join(targetDir, "session.v4.jsonl.zstd");
   entry.target = targetLog;
   if (existsSync(targetLog)) {
-    entry.action = "skip";
-    entry.reason = "目标已存在（幂等：跳过）";
+    // D10：目标已存在**不等于**已完成。上次 `--apply` 被打断、目标被截断、
+    // 或目标来自旧写侧时，只判 existsSync 会把半截文件当「已完成」。
+    // 契约（见文件头 §4）要求比对**解压明文**：一致才 skip，不一致只报 diff。
+    let existingPlaintext = null;
+    try {
+      existingPlaintext = readArchivePlaintext(targetLog);
+    } catch (err) {
+      entry.action = "diff";
+      entry.reason = `目标已存在但无法读取/解压（${String(err?.message ?? err)}）；不自动覆盖`;
+      plan.push(entry);
+      continue;
+    }
+    let wantedPlaintext = null;
+    try {
+      wantedPlaintext = buildTargetBytes(item.source, item.cwd).plaintext;
+    } catch (err) {
+      entry.action = "skip";
+      entry.reason = `源归档无法编译为目标内容（${String(err?.message ?? err)}）`;
+      plan.push(entry);
+      continue;
+    }
+    if (existingPlaintext === wantedPlaintext) {
+      entry.action = "skip";
+      entry.reason = "identical";
+    } else {
+      entry.action = "diff";
+      entry.reason = "目标已存在但内容不一致；不自动覆盖（人工确认后用不同 id 重迁）";
+    }
   }
   plan.push(entry);
 }
@@ -337,6 +391,7 @@ const counts = {
   nativeSessionDirs: nativeDirs.length,
   toCopy: plan.filter((p) => p.action === "copy").length,
   toSkip: plan.filter((p) => p.action === "skip").length,
+  toDiff: plan.filter((p) => p.action === "diff").length,
   totalBytes: plan.reduce((n, p) => n + p.bytes, 0),
 };
 
@@ -355,19 +410,10 @@ if (opts.apply) {
   for (const entry of plan) {
     if (entry.action !== "copy") continue;
     try {
-      const raw = readFileSync(entry.source, "utf8");
-      const lines = raw.split("\n").filter(Boolean);
-      const header = JSON.parse(lines[0]);
-      const cwd = entry.cwd;
-      const upgradedHeader = upgradeHeader(header, cwd);
-      const eventLines = lines.slice(1).map((l) => {
-        try { return upgradeEventLine(l); } catch { return l; }
-      });
-      // 头帧 + 事件帧（两个独立可解码 frame，与原生 materialize() 同构）。
-      const headerFrame = compressZstdFrame(`${JSON.stringify(upgradedHeader)}\n`);
-      const bodyFrame = compressZstdFrame(eventLines.map((l) => `${l}\n`).join(""));
+      // 与计划阶段同源（buildTargetBytes），保证「比对的内容」= 「写入的内容」。
+      const { buffers } = buildTargetBytes(entry.source, entry.cwd);
       mkdirSync(join(entry.target, ".."), { recursive: true });
-      writeFileSync(entry.target, Buffer.concat([headerFrame, bodyFrame]));
+      writeFileSync(entry.target, Buffer.concat(buffers));
       result.applied.push({ id: entry.id, target: entry.target });
     } catch (err) {
       result.errors.push({ id: entry.id, source: entry.source, error: String(err?.message ?? err) });
@@ -387,7 +433,7 @@ if (opts.json) {
   lines.push(`[migrate] mode=${result.mode}  DSH_HOME=${HOME}`);
   lines.push(`[migrate] 旧私有根 ${LEGACY_ROOT_NAME}/ : ${counts.legacyTotal} 个会话归档（其中 ${counts.legacyWithLog} 个含 session.jsonl）`);
   lines.push(`[migrate] dsh 原生根 ${NATIVE_ROOT_NAME}/ : ${counts.nativeSessionDirs} 个 session/import 目录`);
-  lines.push(`[migrate] 待复制 ${counts.toCopy} 个 · 跳过 ${counts.toSkip} 个 · 合计 ${counts.totalBytes} 字节`);
+  lines.push(`[migrate] 待复制 ${counts.toCopy} 个 · 跳过 ${counts.toSkip} 个 · 内容不一致 ${counts.toDiff} 个 · 合计 ${counts.totalBytes} 字节`);
   if (opts.apply) {
     lines.push(`[migrate] 已写入 ${result.applied.length} 个 · 失败 ${result.errors.length} 个`);
     lines.push(`[migrate] ✅ 只 copy 不 move 核验：旧归档仍在 ${result.legacyStillPresent} / ${counts.legacyWithLog} 个`);
@@ -395,8 +441,13 @@ if (opts.json) {
     lines.push(`[migrate] 这是 dry-run（默认）：**没有写任何盘**。加 --apply 才写。`);
   }
   for (const entry of plan) {
-    const mark = entry.action === "copy" ? "→" : "·";
+    const mark = entry.action === "copy" ? "→" : entry.action === "diff" ? "≠" : "·";
     lines.push(`  ${mark} ${entry.id}  ${entry.cwd ?? "(cwd 未知)"}  ${entry.bytes}B  ${entry.reason ?? ""}`);
+  }
+  const diffs = plan.filter((p) => p.action === "diff");
+  if (diffs.length) {
+    lines.push(`[migrate] ⚠️ ${diffs.length} 个目标已存在但内容不一致（action=diff，**未覆盖**）：`);
+    for (const entry of diffs) lines.push(`  ≠ ${entry.id}  ${entry.target}`);
   }
   for (const err of result.errors) {
     lines.push(`  ! ${err.id}  ${err.error}`);

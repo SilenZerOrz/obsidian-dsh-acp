@@ -50,7 +50,7 @@ import { gcBeforeList, detectObsidianSessionsDirs, runGC } from "./gc.mjs";
 import { resolveRuntimeMode, resolvePermissionConfig } from "./lib/runtime-switch.mjs";
 import { detectDshBinary, resolveDshSpawnSpec } from "./doctor.mjs";
 import { loadProviderCatalog } from "./lib/settings-provider-catalog.mjs";
-import { validateCwd } from "./lib/cwd-validator.mjs";
+import { validateCwd, canonicalizeCwd } from "./lib/cwd-validator.mjs";
 import { hasHeadlessJson } from "./lib/version-detect.mjs";
 import { readProfileDefaultModel } from "./lib/http-gateway.mjs";
 import { PACKAGE_VERSION } from "./lib/package-version.mjs";
@@ -415,7 +415,15 @@ function runDshInner(prompt, cwd, onChunk, signal, modelOverride, onFrame, force
       // where --patch is spliced — both flags precede the prompt).
       args.splice(args.length - 1, 0, "--json");
     }
-    const effectiveCwd = cwd || process.cwd();
+    // C6 (卡 -105 / R157): spawn/display from the CANONICAL path. The caller may
+    // hand us `…/a/../b`, `…/b/` or a symlinked spelling; without normalization
+    // the child's cwd (and the tool-card titles derived from it) surfaced the
+    // raw spelling, and dsh's own `ctx.get("fs")`-normalized cwd no longer
+    // matched the archived project. `canonicalizeCwd` falls back to
+    // `path.resolve` when realpath fails, so an about-to-be-created directory
+    // still spawns (no new ENOENT failure mode).
+    const requestedCwd = cwd || process.cwd();
+    const effectiveCwd = canonicalizeCwd(requestedCwd) ?? requestedCwd;
     // Bug B (2026-09-19, #63): pre-validate cwd so spawn doesn't fail with a
     // cryptic Node ENOENT/ENOTDIR/EACCES when the ACP client passes a stale
     // savedSession cwd (e.g. /Users/admin/... after a rename). Throw a clear,
@@ -464,7 +472,9 @@ function runDshInner(prompt, cwd, onChunk, signal, modelOverride, onFrame, force
       );
       // P1-2: hand the reporter layer the session cwd so tool-card titles show
       // project-relative paths ("Read src/a.ts") like claude-agent-acp.
-      translator = createUpdateTranslator({ cwd });
+      // C6 (R157): the canonical spelling, so `/a/b/../c`-style cwds display as
+      // the real project path instead of the raw one.
+      translator = createUpdateTranslator({ cwd: effectiveCwd });
     }
 
     function emitFromStructuredLine(line) {
@@ -865,6 +875,23 @@ async function regenerateSummary(session) {
 }
 
 function createAgent() {
+  // D4 (卡 -98 / R148 A3): per-turn AbortControllers keyed by sessionId.
+  //
+  // `session/cancel` used to be a no-op (`async cancel() { return undefined; }`).
+  // The SDK only hands the notification params to `implementation.cancel()`
+  // (@agentclientprotocol/sdk/dist/acp.js:1011) and NEVER aborts any signal on
+  // our behalf. `ctx.signal` is `responder.signal` (acp.js:577) — it aborts
+  // only when the RESPONSE closes or the connection drops, i.e. it has nothing
+  // to do with session/cancel. So clicking "stop" in Obsidian left the dsh
+  // child running and the client waiting for a `stopReason: "cancelled"` that
+  // never came.
+  //
+  // prompt() registers a controller here; cancel({sessionId}) aborts it; every
+  // execution path (spawn / long) receives THAT signal. Entries are always
+  // removed in prompt()'s finally so a finished turn can never be "cancelled"
+  // later, and a newer turn on the same session is never disarmed by a stale
+  // one.
+  const activeTurns = new Map();
   return {
     async initialize() {
       return {
@@ -1186,7 +1213,39 @@ function createAgent() {
     async authenticate() { return undefined; },
     async logout() { return undefined; },
 
+    /**
+     * D4 (卡 -98): register a per-turn AbortController, then run the real turn.
+     *
+     * The controller is what `session/cancel` aborts. It is ALSO linked to
+     * `ctx.signal` (responder.signal — response closed / connection dropped) so
+     * the pre-existing disconnect behaviour is preserved: whichever source
+     * fires first wins, and prompt()'s finally always unregisters the turn.
+     *
+     * Extraction (instead of inlining the try/finally around the whole body)
+     * keeps this diff to the handler boundary — the turn body is unchanged
+     * apart from receiving `turnSignal` instead of `ctx.signal`.
+     */
     async prompt(params, ctx) {
+      const turn = new AbortController();
+      const onClientAbort = () => {
+        try { turn.abort(ctx?.signal?.reason ?? "client disconnected"); } catch { /* already aborted */ }
+      };
+      if (ctx?.signal) {
+        if (ctx.signal.aborted) onClientAbort();
+        else ctx.signal.addEventListener("abort", onClientAbort, { once: true });
+      }
+      activeTurns.set(params.sessionId, turn);
+      try {
+        return await this._promptTurn(params, ctx, turn.signal);
+      } finally {
+        try { if (ctx?.signal) ctx.signal.removeEventListener("abort", onClientAbort); } catch { /* best-effort */ }
+        // Only drop OUR entry — a later turn on the same session must survive.
+        if (activeTurns.get(params.sessionId) === turn) activeTurns.delete(params.sessionId);
+      }
+    },
+
+    /** The turn body — split out of prompt() so the cancel wiring stays in one place. */
+    async _promptTurn(params, ctx, turnSignal) {
       const session = getSession(params.sessionId) ?? ensureSession(params.sessionId, params.cwd);
       const cwd = session.cwd ?? process.cwd();
       const promptText = extractPromptText(params.prompt);
@@ -1237,7 +1296,9 @@ function createAgent() {
             // t44 多轮记忆（第 1 层）：把 per-session history 交给 proxy 上行。
             // Layer B：outboundMessages 可能含前置 system（未启用时 === history 原数组）。
             messages: outboundMessages,
-            signal: ctx.signal,
+            // D4: the per-turn signal (session/cancel or client disconnect),
+            // not the raw ctx.signal — see the activeTurns comment in createAgent().
+            signal: turnSignal,
             // H-b 修法 C (2026-10-16): adapter 出口防线 — 断言 SSE 帧的
             // sessionId = 本次 session/prompt 的 client sessionId。如果不等
             // （说明上游 3080 漏翻译 / 修了 B 但没修 A），改写并 warn 一次。
@@ -1300,6 +1361,19 @@ function createAgent() {
             },
           });
         } catch (e) {
+          // D4: a session/cancel (or client disconnect) aborts the fetch —
+          // report `cancelled` instead of surfacing an abort as a turn error,
+          // so the client's stop click resolves with the stopReason ACP defines
+          // for it rather than a fake failure message.
+          if (turnSignal.aborted) {
+            // Archive what the user sees (single archive point is skipped by
+            // this return): the user turn always, the partial reply when any.
+            try { recordMessage(session.id, "user", promptText); } catch { /* best-effort */ }
+            try {
+              if (proxyAssistantText) recordMessage(session.id, "assistant", proxyAssistantText);
+            } catch { /* best-effort */ }
+            return { stopReason: "cancelled", usage: { totalTokens: 0, inputTokens: 0, outputTokens: 0 } };
+          }
           // t48: 只**记录**错误文本，不再在此归档（归档统一挪到 finally）。
           // t47 定位：此前归档语句位于 `return proxyResult` 之前，出错时控制流
           // 直接跳到 catch → 归档**从未执行** → messages 只剩 user（roles=user,user）。
@@ -1390,6 +1464,10 @@ function createAgent() {
           const result = await rt.prompt({
             sessionId: params.sessionId,
             prompt: params.prompt,
+            // D4: thread the per-turn signal so session/cancel reaches the
+            // runtime's _activeAbortController (lib/long-runtime.mjs:388-392),
+            // which is what actually stops the in-flight stream / permission wait.
+            signal: turnSignal,
             sessionConfig: {
               model: session.model ?? undefined,
               temperature: typeof session.temperature === "number" ? session.temperature : undefined,
@@ -1457,7 +1535,11 @@ function createAgent() {
               ...textChunk(messageId, chunk),
             }).catch((e) => diagNotifyError(e, "notify text chunk"));
           },
-          ctx.signal,
+          // D4: runDsh registers `signal.addEventListener("abort", () =>
+          // child.kill("SIGTERM"))` (:501-507). Pass the per-turn signal so
+          // session/cancel actually kills the child (ctx.signal here would
+          // never fire on cancel — see createAgent()'s activeTurns note).
+          turnSignal,
           session.model || undefined,
           (frame) => {
             // Structured frame from createUpdateTranslator (legacy shape).
@@ -1527,7 +1609,28 @@ function createAgent() {
       }
     },
 
-    async cancel() { return undefined; },
+    /**
+     * D4 (卡 -98): `session/cancel` — abort the in-flight turn for this session.
+     *
+     * The SDK routes the notification straight here
+     * (@agentclientprotocol/sdk/dist/acp.js:1011) and aborts nothing itself, so
+     * this handler is the ONLY place a cancel becomes real. It aborts the
+     * controller prompt() registered; spawn turns then SIGTERM the dsh child
+     * (runDsh's abort listener), long turns abort `_activeAbortController`
+     * inside lib/long-runtime.mjs, and the proxy path aborts its fetch. The
+     * prompt handler itself resolves with `stopReason: "cancelled"`.
+     *
+     * Cancelling an unknown / already-finished session is a no-op (the client
+     * may race its own stop click against the turn ending).
+     */
+    async cancel(params) {
+      const turn = activeTurns.get(params?.sessionId);
+      if (!turn) return undefined;
+      try {
+        turn.abort("session/cancel");
+      } catch { /* already aborted — nothing left to do */ }
+      return undefined;
+    },
   };
 }
 
@@ -1554,15 +1657,38 @@ function extractPromptText(prompt) {
  */
 async function installMockCordisCtx() {
   const chunks = parseMockChunksEnv();
+
+  // D4 (卡 -98) test hook: DSH_ACP_MOCK_LLM_HOLD_MS makes the fake stream wait
+  // (respecting options.signal) after the Nth chunk (DSH_ACP_MOCK_LLM_HOLD_AFTER,
+  // default 1), so a protocol test can fire `session/cancel` at a turn that is
+  // genuinely in flight anda client-visible frame has already landed. Without the
+  // hold every mock turn finishes in the same tick and there is nothing to
+  // cancel. Test-only — the mock ctx itself only exists under DSH_ACP_MOCK_LLM=1.
+  const holdMs = Number(process.env.DSH_ACP_MOCK_LLM_HOLD_MS ?? 0);
+  const holdAfter = Math.max(1, Number(process.env.DSH_ACP_MOCK_LLM_HOLD_AFTER ?? 1));
   return {
     llm: {
       stream(_options) {
         return (async function* () {
+          let yielded = 0;
           for (const c of chunks) {
             if (_options && _options.signal && _options.signal.aborted) {
               throw new Error("aborted");
             }
             yield c;
+            yielded += 1;
+            if (holdMs > 0 && yielded === holdAfter) {
+              await new Promise((resolve) => {
+                const timer = setTimeout(resolve, holdMs);
+                _options?.signal?.addEventListener("abort", () => {
+                  clearTimeout(timer);
+                  resolve();
+                }, { once: true });
+              });
+              if (_options && _options.signal && _options.signal.aborted) {
+                throw new Error("aborted");
+              }
+            }
           }
         })();
       },

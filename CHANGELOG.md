@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.4.3
+
+> **未发布**。版本号以 `package.json` 的 `version` 为准（截至本条目写入时仍是
+> `0.4.2`；bump 属发版 checklist 的 A9 步，不在本批改动内）。
+> 本批 = 0.4.3 A/B 两组卡（`obsidian-dsh-acp-96…-108`）的落地改动。
+
+### Added
+
+- **声明层与 dsh 0.3.0 线对齐（B1 / 卡 `-103`）**：`engines.node` 抬到
+  `^24.22.3 || >=26.13.1`（与宿主 `@deepseek-ai/dsh@0.3.0-rc.2` 同值）；
+  `@deepseek-ai/dsh-acp` peer 上界放宽到 `<0.4.0-0` 并显式列出 `0.2.2-rc.5` /
+  `0.3.0-0` 两个预发布锚点（只写宽上界时 npm 对 `0.3.0-rc.2` 仍判 false）；
+  `zod` peer 放宽到 `^3.25.76 || ^4.6.6`；`@deepseek-ai/dsh-client-locale` 补显式
+  可选 peer 范围（不再裸名，避免装到 `dist-tags.latest = 0.0.1-rc.1`）。
+  `doctor` 的 peer/Node 判定器同步扩成能解析 `||` 与 `^`。
+- **React 19 客户端兼容（B2 / 卡 `-104`）**：`react` 从 `dependencies` 移到
+  `peerDependencies`（`^19.3.1`、optional），客户端产物只 `require("react")` 走宿主
+  模块表，不再自带副本。
+- **cwd 规范化后相等（B3 / 卡 `-105`）**：`lib/cwd-validator.mjs` 新增
+  `canonicalizeCwd` / `cwdEquals` / `cwdLookupCandidates`，归档扫描、会话列表筛选、
+  spawn 工作目录统一走同一份判定；`..`、尾斜杠、软链三种写法命中同一条记录。
+- **cordis 4.2 监听器语义（B4 / 卡 `-106`）**：`app/ready` 兜底监听器显式 catch
+  同步 throw 与异步拒绝（4.2 会把它们聚合/记日志，4.0/4.1 会直接中断分发）；
+  teardown 改用 `ctx.effect()`（cordis 从不 emit `"dispose"`，旧监听器在三个版本上
+  都不会被调用）。
+- **`doctor` 会话后端探测（B5 / 卡 `-107`）**：新增 `detectSessionBackend()` 与
+  `ARCHIVE_UNSUPPORTED_BACKEND` / `ARCHIVE_BACKEND_JSONL` / `ARCHIVE_BACKEND_UNVERIFIED`
+  / `ARCHIVE_BACKEND_NOT_APPLICABLE`。宿主切到 SQLite 持久化时明确报「归档/回收站/
+  导出不可用」，取不到证据时报「未知」而不是假绿。
+- **「先升 Node 再升 dsh」发版前置（B6 / 卡 `-108`）**：`docs/规范/发布SOP.md`
+  新增 §0a，判据从 `package.json#engines.node` 现读，并写明不达标时 `npm i -g`
+  会 `EBADENGINE`。
+- **`session/cancel` 真实中止（A3 / 卡 `-98`）**：`cancel()` 不再是空实现；按
+  `sessionId` 注册 per-turn `AbortController`，spawn 路径据此 `SIGTERM` 子进程、
+  long 路径据此 abort `options.signal`，客户端拿到 `stopReason: "cancelled"`。
+- **index 生命周期治理（A4 / 卡 `-99`）**：启动兜底定时器句柄统一登记、`stop()`
+  逐个清理，并加 `_stopped` 终态闸（dispose 之后到达的兜底触发一律作废）。
+- **投影缓存按 `DSH_HOME` 定位（A5 / 卡 `-100`）**：面板读取
+  `<DSH_HOME>/storages/session_projcache/sessions`，不再自拼 `homedir()/.dsh`；
+  改为异步批读（并发上限 32），冷读事件循环停顿由 ~351 ms 降到 ~3 ms。
+- **GC dry-run 安全化（A1 / 卡 `-96`）**：`runGC` 把 env 的 REPORT_ONLY 与调用方的
+  `reportOnly` / `clean === false` 合成同一个删除布尔；`delete === false` 只填
+  `wouldRemove`；参照集为空时一律不删。
+
+### Fixed
+
+- **迁移脚本幂等契约（A6 / 卡 `-101`）**：`migrate-archive-to-dsh-native.mjs`
+  的目标已存在时比对解压明文，一致才 `skip`，不一致落 `diff` 且不覆盖（原先只看
+  `existsSync`，半截文件会被当成已完成）。
+- **诊断日志路径（A6 / 卡 `-101`）**：`index.mjs` 的双写受 `DSH_ACP_DEBUG=1` 控制，
+  路径走 `DSH_ACP_LOG_DIR`（默认 `<DSH_HOME>/logs`），带大小上限与轮转、`0600` +
+  `O_NOFOLLOW`；不再无条件写一个固定的全局可写路径。
+- **死代码三元（A6 附带 / 卡 `-99` D12）**：`mode === "long" ? "spawn" : "spawn"`。
+
+### Docs
+
+- **版本号口径**：批次号 `0.4.3` 是用户裁决的批次名；`package.json#version` **本批
+  未改**，bump 属发版 checklist §A9。
+- 三语 README：新增 `dsh version support` 段（值与 `package.json` 同源），
+  「环境要求」与 `nodePath` 说明抬到 `^24.22.3 || >=26.13.1`；
+  「已知限制」补两条能力边界 —— **dsh 0.3.0+ 不再支持按 session-id 续跑 GUI 会话**
+  （本适配器从未用过 `--session-id`，故功能不受影响），以及 **profile 里装的包何时
+  覆盖 / 不覆盖 bundle 插入的行**（本插件自己不声明该包，落「行为不变」支）。
+
+### Notes
+
+- 协议 / API **无不兼容变更**（无 `### Breaking`）。
+- `engines.dsh` 保持 `>=0.1.6-alpha.1` **不加下界以外的约束**：预发布宿主是否被
+  DSH 自身激活闸放行，属宿主侧 semver 判定（是否带 `includePrerelease` 未证实），
+  本仓只声明区间。
+- 发布门禁读数（本批改动落地时）：`test:unit` **578 pass / 0 fail**；
+  新增入库测试 `test/r150`/`r151`/`r152`/`r153`/`r155`/`r158`/`r159` 各自全绿。
+
 ## 0.4.2 (2026-11-17)
 
 本批为 **0.4.2 收口轮**：会话仓库单一来源（W1）+ 跨界面会话实时同步（W2）+ G1 冷启收口，

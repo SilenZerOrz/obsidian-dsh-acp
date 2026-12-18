@@ -82,9 +82,39 @@ built-in agents.*
 
 ## Requirements
 
-- **Node.js >= 22.13**
+- **Node.js `^24.22.3 || >=26.13.1`** — the same range dsh 0.3.x itself requires
+  (`package.json#engines.node`). Node 24.21 and older fail this check: `npm`
+  reports `EBADENGINE` (an error under `--engine-strict`, a warning otherwise),
+  so upgrade Node **before** upgrading the dsh CLI.
 - A bootable **`dsh`** backend (see [Headless profile bootstrap](#headless-profile-bootstrap))
 - **Obsidian** with the **Agent Client** community plugin (for the Obsidian path)
+
+### dsh version support
+
+Both ranges below are read from `package.json` — treat that file as the single
+source of truth and do not copy the numbers into other docs.
+
+| Declaration | Value | What it governs |
+|---|---|---|
+| `engines.dsh` | `>=0.1.6-alpha.1` | activation-time declaration, **no upper bound** |
+| `peerDependencies["@deepseek-ai/dsh-acp"]` | `>=0.1.6-alpha.1 <0.3.0-0 \|\| >=0.2.2-rc.5 <0.3.0-0 \|\| >=0.3.0-0 <0.4.0-0` | install-time peer range |
+| `engines.node` | `^24.22.3 \|\| >=26.13.1` | Node floor — same value dsh 0.3.x declares |
+
+Why the peer range spells out anchor versions: `node-semver` only lets a
+prerelease satisfy a range when some comparator shares its exact
+`major.minor.patch` tuple *and* carries a prerelease tag. A range that merely
+looks broad (e.g. one that only sets an exclusive upper bound) still excludes a
+prerelease host on that line, so both known-good prerelease anchors are spelled
+out instead of being implied.
+
+**Status of the 0.3.0 line.** `0.3.0-rc.2` is the newest published dsh release
+(there is no GA yet) and it is inside the peer range above. On that line two
+upstream changes affect this adapter and are documented under
+[Known limitations](#known-limitations): replaying a GUI session by session id
+is closed, and a profile-local package no longer overrides a `dsh.bundle` row.
+Whether a prerelease host is *admitted by the host's own activation gate* is a
+host-side semver decision (this repo only declares the range); runtime
+verification per host version happens in the release checklist, not here.
 
 ## Install
 
@@ -125,7 +155,8 @@ runtime profile.
    - **Display name**: `DeepSeek Harness (ACP)`
    - **Command**: absolute path to this package's `dsh-acp.mjs`
    - **Args**: *(empty)*
-3. Set the plugin's **`nodePath`** to a real `node` binary (>= 22.13).
+3. Set the plugin's **`nodePath`** to a real `node` binary
+   (`^24.22.3 || >=26.13.1` — see [Requirements](#requirements)).
 4. Reload Obsidian (`Cmd/Ctrl-R`) and pick *DeepSeek Harness (ACP)* in the agent
    picker.
 
@@ -277,7 +308,7 @@ CLI on your system (`DSH_ACP_SPAWN_PROFILE` overrides the profile; it defaults t
 | `DSH_ACP_LOG_MAX_BYTES` | log size cap (bytes) before rotation | `5242880` (5 MB) |
 | `DSH_ACP_LOG_KEEP` | rotated log files to keep | `2` |
 | `DSH_ACP_PERSIST_DEBOUNCE_MS` | debounce window for index writes | `100` |
-| `DSH_ACP_PERMISSION_TIMEOUT_MS` | approval auto-reject timeout | `300000` |
+| `DSH_ACP_PERMISSION_TIMEOUT_MS` | **deprecated** — kept only so old configs don't error; approval requests now wait for turn cancel / session close | *(ignored)* |
 | `DSH_ACP_PERMISSION_EDIT_TOOLS` | tools treated as edit-style | `Edit,Write,MultiEdit,NotebookEdit` |
 | `DSH_ACP_RUNTIME_MODE` | `long` / `spawn` explicit override | *(auto)* |
 | `DSH_ACP_SPAWN_FALLBACK` | fall back to spawn if long init fails | `true` |
@@ -316,6 +347,30 @@ copy-pasteable fix commands.
   used to hang (0.3.8 and earlier). The router now forwards the server-initiated
   request to the client and writes the reply back. The default web profile
   **does not expose bash/write tools**, so most users never hit this either way.
+- **No "continue a GUI session by session id" (dsh 0.3.0+)** — upstream closed
+  this path: `dsh --profile headless --session-id <id>` now refuses a Session
+  that recorded an agent preset (`session "<id>" runs under agent preset
+  "<preset>", which the one-shot runner does not compose`), and any Web/Desktop
+  turn records one. This adapter never used `--session-id`, so nothing here
+  breaks: the spawn path starts a fresh `dsh --profile headless` process per
+  turn, and the long/proxy paths keep the session alive inside the dsh web
+  profile. Session **resume** in the side panel means "reopen the conversation
+  under its own id so the client can keep chatting", not "adopt the same host
+  Session by id" — a native by-id replay is not available on 0.3.0+.
+- **A profile-local copy does not override a bundle row** — this plugin ships
+  `dsh.bundle.patch` (`cordis.patch.yml`), so it *inserts* a row rather than
+  being loaded as one. Under the current dsh bundle-row package selection
+  (upstream guide `bundle-row-package-selection`), a package installed into a
+  profile no longer replaces the package behind a row that a bundle inserts
+  under the same name **when that bundle declares the package under
+  `dependencies` / `optionalDependencies`**. When the bundle declares it only
+  under `peerDependencies` / `devDependencies`, or not at all, the row is
+  unchanged: it loads the copy in `<profile>/node_modules` when one exists.
+  This plugin declares itself under neither, so installing a newer
+  `obsidian-dsh-acp` next to a profile does **not** silently take over the row
+  — and a row you add yourself in the profile's `cordis.patch.yml` keeps
+  loading your copy. To pin a row to one specific file, disable it and insert a
+  row that names your copy by path instead of by package name.
 
 ## Headless credential setup
 

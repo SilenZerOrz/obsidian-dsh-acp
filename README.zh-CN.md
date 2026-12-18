@@ -73,9 +73,33 @@ dsh  （headless 一次性任务，或长驻的 dsh web gateway）
 
 ## 环境要求
 
-- **Node.js >= 22.13**
+- **Node.js `^24.22.3 || >=26.13.1`** —— 与 dsh 0.3.x 自身的要求一致
+  （`package.json#engines.node`）。24.21 及更早的 Node 不过这条检查：`npm` 会报
+  `EBADENGINE`（`--engine-strict` 下是错误，否则是警告），所以 **先升 Node，
+  再升 dsh CLI**。
 - 一个能启动的 **`dsh`** 后端（见 [Headless profile 引导](#headless-profile-引导)）
 - **Obsidian** + **Agent Client** 社区插件（走 Obsidian 路径时）
+
+### dsh 版本支持
+
+下面两个区间都从 `package.json` 读取 —— 以该文件为唯一真源，不要把这些数字抄进别的文档。
+
+| 声明 | 值 | 管什么 |
+|---|---|---|
+| `engines.dsh` | `>=0.1.6-alpha.1` | 激活期声明，**无上界** |
+| `peerDependencies["@deepseek-ai/dsh-acp"]` | `>=0.1.6-alpha.1 <0.3.0-0 \|\| >=0.2.2-rc.5 <0.3.0-0 \|\| >=0.3.0-0 <0.4.0-0` | 安装期 peer 区间 |
+| `engines.node` | `^24.22.3 \|\| >=26.13.1` | Node 下界 —— 与 dsh 0.3.x 声明同值 |
+
+为什么 peer 区间要显式写锚点版本：`node-semver` 只有在区间里存在**同
+`major.minor.patch` 且自带预发布标记**的比较符时，才让预发布版本满足该区间。
+看起来够宽、但只靠一个排他上界的区间仍会排除该线上的预发布宿主，所以两个已知可用的
+预发布锚点都写成显式项，而不是留给上界去暗示。
+
+**0.3.0 线的状态。** `0.3.0-rc.2` 是 dsh 当前最新发布版（尚无 GA），且落在上面的
+peer 区间内。该线上有两处上游变更影响本适配器，已写在
+[已知限制](#已知限制) 一节：按 session id 续跑 GUI 会话已关死；profile 里装的包
+不再覆盖 `dsh.bundle` 插入的行。预发布宿主是否被**宿主自己的激活闸**放行，属宿主侧
+semver 判定（本仓只负责声明区间）；逐版本的运行时验证在发版 checklist 里做，不在此处。
 
 ## 安装
 
@@ -113,7 +137,8 @@ dsh  （headless 一次性任务，或长驻的 dsh web gateway）
    - **Display name**：`DeepSeek Harness (ACP)`
    - **Command**：本包 `dsh-acp.mjs` 的绝对路径
    - **Args**：*（留空）*
-3. 把插件的 **`nodePath`** 指向一个真实的 `node`（>= 22.13）。
+3. 把插件的 **`nodePath`** 指向一个真实的 `node`
+   （`^24.22.3 || >=26.13.1`，见 [环境要求](#环境要求)）。
 4. 重载 Obsidian（`Cmd/Ctrl-R`），在 agent 选择器里选 *DeepSeek Harness (ACP)*。
 
 > **`customAgent.env` 是 `{ key, value }` 对象数组 —— 不是 `"KEY=VALUE"` 字符串。**
@@ -250,7 +275,7 @@ dsh-acp doctor --gc    # 立即执行清理
 | `DSH_ACP_LOG_MAX_BYTES` | 日志轮转大小上限（字节） | `5242880`（5 MB） |
 | `DSH_ACP_LOG_KEEP` | 保留的轮转日志数 | `2` |
 | `DSH_ACP_PERSIST_DEBOUNCE_MS` | 索引写入的防抖窗口 | `100` |
-| `DSH_ACP_PERMISSION_TIMEOUT_MS` | 审批自动拒绝超时 | `300000` |
+| `DSH_ACP_PERMISSION_TIMEOUT_MS` | **已废弃** —— 保留只为老配置不报错；审批请求现在等 turn cancel / session close | *（忽略）* |
 | `DSH_ACP_PERMISSION_EDIT_TOOLS` | 视作编辑类的工具 | `Edit,Write,MultiEdit,NotebookEdit` |
 | `DSH_ACP_RUNTIME_MODE` | `long` / `spawn` 显式覆盖 | *（自动）* |
 | `DSH_ACP_SPAWN_FALLBACK` | long 初始化失败时回退 spawn | `true` |
@@ -285,6 +310,24 @@ dsh-acp doctor --gc    # 立即执行清理
   （`session/request_permission`）在 0.3.8 及以前会挂起。现由 router 把服务端发起的请求
   转给客户端并回写应答。默认 web profile **不暴露 bash/write 工具**，无论修复前后用户
   实际都很难碰到。
+- **不再支持「按 session-id 续跑 GUI 会话」（dsh 0.3.0+）** —— 上游已关死这条路：
+  `dsh --profile headless --session-id <id>` 会拒绝一个已记录 agent preset 的会话
+  （`session "<id>" runs under agent preset "<preset>", which the one-shot runner does
+  not compose`），而在 Web/Desktop 界面跑过一轮的会话就会记上 preset。本适配器**从未**
+  用过 `--session-id`，所以功能不受影响：spawn 路径每轮都起一个新的
+  `dsh --profile headless` 进程；long/proxy 路径把会话留在 dsh web profile 内保持
+  存活。侧栏里的会话 **resume** 指的是「按它自己的 id 重新打开这段对话、让客户端能
+  接着聊」，不是「用同一个 id 接管宿主会话」—— 0.3.0+ 上没有原生的按 id 续跑。
+- **profile 里装的副本不会覆盖 bundle 插入的行** —— 本插件提供
+  `dsh.bundle.patch`（`cordis.patch.yml`），是**插入**一行，而不是被当作行加载。
+  按当前 dsh 的 bundle 行包选择语义（上游 guide `bundle-row-package-selection`），
+  当某个 bundle 把某包声明在 `dependencies` / `optionalDependencies` 时，装进
+  profile 的包不再替换该 bundle 同名插入的行所加载的包；而当 bundle 只声明在
+  `peerDependencies` / `devDependencies`、或根本不声明时，该行**行为不变**：
+  有 `<profile>/node_modules` 副本就加载该副本。本插件两者都不声明，所以在 profile
+  旁边装一个更新的 `obsidian-dsh-acp` **不会**静默顶替这一行；你自己在 profile 的
+  `cordis.patch.yml` 里加的行，加载的也仍是你那份副本。要把某一行钉死到具体文件，
+  先把它 disable，再插入一行、用**路径**（而不是包名）指向你的副本。
 - **headless 凭据（dsh CLI ≥ 0.2.1-rc.2）** —— `headless` profile 禁用托管凭据存储
   （不读 `~/.dsh/.credentials.yaml`）；API-key 回退链：`process.env` → `<cwd>/.env` →
   `$DSH_HOME/.env`。详见下方「headless 凭据设置」。

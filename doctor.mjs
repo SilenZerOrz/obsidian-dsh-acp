@@ -602,13 +602,36 @@ export function compareSemver(a, b) {
 }
 
 /**
- * 判断 version 是否满足形如 `>=0.1.6-alpha.1 <0.3.0` 的空格分隔区间。
- * 支持 `>=` / `>` / `<=` / `<` / `=`；无比较符视为 `=`。
- * @returns {boolean|null} null = 无法判定（版本或区间不可解析）
+ * 把 `^X.Y.Z[-pre]` 展开为 `>=X.Y.Z[-pre] <上界`（npm caret 语义）。
+ * 只覆盖本插件声明里出现的形态；无法解析返回 null。
  */
-export function satisfiesRange(version, range) {
-  if (compareSemver(version, "0.0.0") === null) return null;
-  for (const part of String(range).trim().split(/\s+/).filter(Boolean)) {
+function expandCaret(part) {
+  const m = /^\^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(part);
+  if (!m) return null;
+  const [, ma, mi, pa, pre = ""] = m;
+  const major = +ma, minor = +mi, patch = +pa;
+  const upper = major > 0 ? `${major + 1}.0.0`
+    : minor > 0 ? `0.${minor + 1}.0`
+      : `0.0.${patch + 1}`;
+  return `>=${ma}.${mi}.${pa}${pre} <${upper}`;
+}
+
+/**
+ * 判断单个空格分隔的合取分支（`>=a <b`）。支持 `>=` / `>` / `<=` / `<` / `=` / `^`。
+ * @returns {boolean|null} null = 无法判定
+ */
+function satisfiesConjunction(version, branch) {
+  const tokens = [];
+  for (const tok of branch.trim().split(/\s+/).filter(Boolean)) {
+    if (tok.startsWith("^")) {
+      const expanded = expandCaret(tok);
+      if (expanded === null) return null;
+      tokens.push(...expanded.split(" "));
+    } else {
+      tokens.push(tok);
+    }
+  }
+  for (const part of tokens) {
     const m = /^(>=|<=|>|<|=)?(.+)$/.exec(part);
     if (!m) return null;
     const op = m[1] || "=";
@@ -623,6 +646,26 @@ export function satisfiesRange(version, range) {
   return true;
 }
 
+/**
+ * 判断 version 是否满足区间。支持 `||` 并联（任一分支满足即可）与 `^` caret，
+ * 这是 package.json 里 `engines.node: "^24.22.3 || >=26.13.1"` 与
+ * peer 的「已知可用锚点」写法所必需的。比较为「含预发布」（与 DSH 宿主
+ * plugin-compatibility 的 `{ includePrerelease: true }` 口径一致）。
+ * @returns {boolean|null} null = 无法判定（版本或区间不可解析）
+ */
+export function satisfiesRange(version, range) {
+  if (compareSemver(version, "0.0.0") === null) return null;
+  const branches = String(range).split("||").map((s) => s.trim()).filter(Boolean);
+  if (branches.length === 0) return null;
+  let undecidable = false;
+  for (const branch of branches) {
+    const r = satisfiesConjunction(version, branch);
+    if (r === true) return true;
+    if (r === null) undecidable = true;
+  }
+  return undecidable ? null : false;
+}
+
 /** Obsidian 的 obsidian.json 默认位置（macOS / Windows / Linux）。 */
 export function defaultObsidianJsonPath(platform = process.platform, home = homedir()) {
   if (platform === "darwin") return join(home, "Library", "Application Support", "obsidian", "obsidian.json");
@@ -633,12 +676,23 @@ export function defaultObsidianJsonPath(platform = process.platform, home = home
   return join(home, ".config", "obsidian", "obsidian.json");
 }
 
-/** 本插件声明的 dsh-acp peer 区间（与 package.json 保持一致）。
+/** 本插件声明的 dsh-acp peer 区间（与 package.json peerDependencies 逐字一致）。
  *  2026-10-30 更正：原值 `<0.3.0` 与 package.json 的 `<0.3.0-0` 不一致
- *  （0.3.0-rc.x 在前者内、在后者外），注释声称的「保持一致」此前是假的。 */
-export const DSH_ACP_PEER_RANGE = ">=0.1.6-alpha.1 <0.3.0-0";
-/** 本插件要求的最低 Node 版本（engines.node）。 */
-export const MIN_NODE_VERSION = "22.13.0";
+ *  （0.3.0-rc.x 在前者内、在后者外），注释声称的「保持一致」此前是假的。
+ *  2026-12-15（B1 / R155）：上界放宽到 `<0.4.0-0`，并按「已知可用锚点」显式开
+ *  0.2.2-rc.5（本机 profile 实装版）与 0.3.0-0 起（目标版 0.3.0-rc.2 所在线）。
+ *  为什么不能只写 `<0.4.0-0`：npm 的 peer 判定用裸 semver，预发布版本只有
+ *  「区间里存在同 major.minor.patch 且带预发布的比较符」才会被纳入；因此
+ *  `<0.4.0-0` 单分支对 0.3.0-rc.2 仍判 false（实测）。显式锚点才让 npm 侧不 ERESOLVE。
+ *  本文件的判定是「含预发布」口径，与宿主 dsh-app-boot plugin-compatibility 的
+ *  `{ includePrerelease: true }` 一致。 */
+export const DSH_ACP_PEER_RANGE =
+  ">=0.1.6-alpha.1 <0.3.0-0 || >=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-0 <0.4.0-0";
+/** 本插件要求的最低 Node 版本（engines.node 的下界，用于提示文案）。 */
+export const MIN_NODE_VERSION = "24.22.3";
+/** 本插件声明的 Node 区间（与 package.json engines.node 逐字一致）。
+ *  宿主 @deepseek-ai/dsh@0.3.0-rc.2 的 engines.node 原文即此值；0.2.2-rc.5 是 `>=24.9.0`。 */
+export const MIN_NODE_RANGE = "^24.22.3 || >=26.13.1";
 
 function readJsonSafe(file) {
   try { return JSON.parse(readTextSafe(file)); } catch { return null; }
@@ -820,14 +874,14 @@ export function diagnoseObsidianDeps(opts = {}) {
 
   // ⑦ Node 版本
   const nodeVersion = opts.nodeVersion ?? process.version;
-  const nodeOk = satisfiesRange(String(nodeVersion).replace(/^v/, ""), `>=${MIN_NODE_VERSION}`);
+  const nodeOk = satisfiesRange(String(nodeVersion).replace(/^v/, ""), MIN_NODE_RANGE);
   if (nodeOk === null) {
-    add("node-version", "fail", `无法解析 Node 版本：${nodeVersion}`, `升级 Node 到 >= ${MIN_NODE_VERSION}`);
+    add("node-version", "fail", `无法解析 Node 版本：${nodeVersion}`, `升级 Node 到 ${MIN_NODE_RANGE}`);
   } else if (!nodeOk) {
-    add("node-version", "fail", `Node ${nodeVersion} 低于要求 >= v${MIN_NODE_VERSION}`,
-      `升级 Node 到 >= v${MIN_NODE_VERSION}（当前所用 node 路径见 \`which node\`）`);
+    add("node-version", "fail", `Node ${nodeVersion} 不满足 engines.node ${MIN_NODE_RANGE}`,
+      `升级 Node 到 ${MIN_NODE_RANGE}（当前所用 node 路径见 \`which node\`）`);
   } else {
-    add("node-version", "ok", `Node ${nodeVersion} >= v${MIN_NODE_VERSION}`, "");
+    add("node-version", "ok", `Node ${nodeVersion} 满足 engines.node ${MIN_NODE_RANGE}`, "");
   }
 
   // ⑧ dsh spawn spec 可解析
@@ -1063,13 +1117,17 @@ export async function runDoctorCli(argv = process.argv.slice(3)) {
     } else {
       console.log(`📁 [GC] 检测到 ${dirs.length} 个 Obsidian sessions 目录（已被纳入 GC 对账）：`);
       for (const d of dirs) console.log("        " + d);
-      const report = gc.runGC(dirs); // REPORT_ONLY 模式只报告，不真删
+      // 健康检查必须零副作用：这里强制 dry-run，只有 `doctor --gc` 才真删。
+      const report = gc.runGC(dirs, { reportOnly: true });
       const gcEnabled = gc.GC_ENABLED;
-      if (report.removed.length) {
-        console.log(`        ⚠ 发现 ${report.removed.length} 个"Obsidian 已删但 adapter 仍残留"的孤儿会话。`);
-        for (const id of report.removed.slice(0, 12)) console.log("          - " + id);
+      const orphans = report.wouldRemove ?? report.removed;
+      if (orphans.length) {
+        console.log(`        ⚠ 发现 ${orphans.length} 个"Obsidian 已删但 adapter 仍残留"的孤儿会话。`);
+        for (const id of orphans.slice(0, 12)) console.log("          - " + id);
         console.log("        Obsidian 每次拉会话列表时会自动清理这些孤儿。");
         console.log("        现在立即清理：node dsh-acp.mjs doctor --gc");
+      } else if (report.code === "GC_REFERENCE_SET_UNAVAILABLE") {
+        console.log(`        ⚠ 参照集不可用（sessions 目录里没有任何会话 id）→ GC 已跳过，不删除任何会话。`);
       } else {
         console.log(`        ✅ 无孤儿会话（adapter 索引与 Obsidian 已同步）。GC ${gcEnabled ? "已启用(自动)" : "已关闭(off)"}。`);
       }
@@ -1079,14 +1137,55 @@ export async function runDoctorCli(argv = process.argv.slice(3)) {
   }
   console.log("");
 
+  // —— C9（卡 -107 / R159）：会话后端类型探测 —— 只读，零写/删路径 ——
+  // dsh 0.3.0-rc.2 默认仍是 JSONL，但新增了 opt-in 的 SQLite 持久化后端。
+  // 本插件的归档 / 回收站 / 导出按 `.jsonl.zstd` 读；宿主切到 SQLite 后这些
+  // 功能会静默失效，而旧版 doctor 只查目录与孤儿 ⇒ 假绿灯。这里只做探测与
+  // 结论播报，不创建 / 不删除 / 不打开任何数据库（见 archive-store 的
+  // detectSessionBackend 注释）。A1 的 GC 调用（上方）保持原样。
+  let backendUnsupported = false;
+  try {
+    const store = await import("./archive-store.mjs");
+    const probe = store.detectSessionBackend();
+    if (!probe.applies) {
+      console.log(`🗄️ [Backend] ${probe.code}：私根模式（DSH_ACP_ARCHIVE_IN_MAIN=0），宿主后端不影响归档读侧。`);
+      console.log(`        探测结果仅作参考：${probe.detail}${probe.evidence ? `（${probe.evidence}）` : ""}`);
+    } else if (probe.backend === store.SESSION_BACKEND.SQLITE) {
+      backendUnsupported = true;
+      console.log(`🗄️ [Backend] ${probe.code}：宿主会话后端不是 JSONL —— ${probe.detail}。`);
+      console.log(`        ⚠ 归档 / 回收站 / 导出将不可用：它们按 .jsonl.zstd 读取，SQLite 里的会话读不到。`);
+      if (probe.evidence) console.log(`        证据：${probe.evidence}`);
+      console.log(`        处置：在 profile 里把会话持久化切回 dsh-session-persistence-jsonl，或接受这些功能失效。`);
+    } else if (probe.backend === store.SESSION_BACKEND.JSONL) {
+      console.log(`🗄️ [Backend] ${probe.code}：${probe.detail} ✅`);
+    } else {
+      console.log(`🗄️ [Backend] ${probe.code}：未能取证 —— ${probe.detail}（判「未知」，不判「正常」）。`);
+      console.log(`        复核：设置 DSH_HOME 指向 dsh 主目录后重试，或人工确认 profile 用的是哪种持久化后端。`);
+    }
+  } catch (e) {
+    // 探测本身失败也必须给出「未知」结论，不能静默跳过。
+    console.log(`🗄️ [Backend] ARCHIVE_BACKEND_UNVERIFIED：探测失败（${(e && e.message) || e}）→ 判「未知」，不判「正常」。`);
+  }
+  console.log("");
+
   // —— GC 立即清理子命令（doctor --gc）—— */
   if (argv.includes("--gc")) {
     try {
       const gc = await import("./gc.mjs");
-      const r = gc.runGC();
-      console.log(`🧹 [GC] 已清理 ${r.removed.length} 个孤儿会话。`);
-      for (const id of r.removed) console.log("   - " + id);
-      console.log(`   剩余 adapter 会话 ${gc.allSessions().length} 个（Obsidian 显示的均保留）。`);
+      const store = await import("./archive-store.mjs");
+      // 显式清理：clean=true。env REPORT_ONLY=1 仍然优先（文档承诺 dry-run），
+      // 此时 runGC 只填 wouldRemove、removed 恒空。
+      const r = gc.runGC(undefined, { clean: true });
+      if (r.reportOnly) {
+        console.log(`🧹 [GC] dry-run（DSH_ACP_GC_REPORT_ONLY=1）：将清理 ${r.wouldRemove.length} 个孤儿会话，本次未删除。`);
+        for (const id of r.wouldRemove) console.log("   - " + id);
+      } else if (r.code === "GC_REFERENCE_SET_UNAVAILABLE") {
+        console.log(`🧹 [GC] 参照集不可用（sessions 目录里没有任何会话 id）→ 已跳过，未删除任何会话。`);
+      } else {
+        console.log(`🧹 [GC] 已清理 ${r.removed.length} 个孤儿会话。`);
+        for (const id of r.removed) console.log("   - " + id);
+      }
+      console.log(`   剩余 adapter 会话 ${store.allSessions().length} 个（Obsidian 显示的均保留）。`);
       console.log(`   提示：也可在 Obsidian 设置 DSH_ACP_GC=off 关闭自动 GC。`);
       process.exit(0);
     } catch (e) {
@@ -1152,18 +1251,27 @@ export async function runDoctorCli(argv = process.argv.slice(3)) {
   }
 
   // 补充：跑一次轻量 headless 探测（若非 ENOENT）—— 可选，避免每次耗时
-  if (issues.length === 0) {
+  if (issues.length === 0 && !backendUnsupported) {
     console.log("✅ 体检通过：未发现明显配置问题。");
+  } else if (issues.length === 0 && backendUnsupported) {
+    // C9：后端不支持时绝不能给「体检通过」——那正是本卡要消灭的假绿灯。
+    console.log("⚠️ 体检未通过：会话后端不是 JSONL（ARCHIVE_UNSUPPORTED_BACKEND），归档/回收站/导出不可用。");
   } else {
     console.log(`发现 ${issues.length} 个问题：`);
     console.log(formatDiagnosis(issues));
+    if (backendUnsupported) {
+      console.log("");
+      console.log("⚠️ 另有 1 个非配置类问题：会话后端不是 JSONL（ARCHIVE_UNSUPPORTED_BACKEND），归档/回收站/导出不可用。");
+    }
     if (doAuto) {
       console.log("\n⚠️ 自动修复：以下操作需逐条确认。答 y 执行，n 跳过，q 退出。");
       // 自动修复只做无副作用或低风险的安全动作（此处为示例，真正自动修复由具体 issue 实现）
       console.log("   （当前版本自动修复仅输出指引，不擅自改配置；如需自动改配置请在 issue 的 fix 中显式实现）");
     }
   }
-  process.exit(issues.length === 0 ? 0 : 1);
+  // 退出码：配置问题或「后端不支持」都算失败（1）；判「未知」不改变退出码
+  // （取证不到不等于故障，但输出里已明确写「未知」，不会伪装成绿）。
+  process.exit(issues.length === 0 && !backendUnsupported ? 0 : 1);
 }
 
 // 直接以 `dsh-acp doctor`（或 node doctor.mjs doctor）运行时走 CLI。

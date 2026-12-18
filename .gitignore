@@ -96,6 +96,20 @@ test/*
 !test/r134-archive-sync.test.mjs
 # 卡 -66（W2-a 跨界面会话同步）：SSE 订阅契约单测进 test:unit，故须入库。
 !test/acp-session-events.test.mjs
+# 卡 -98（R148 A3 / D4 session/cancel）：取消路径单测进 test:unit，故须入库。
+!test/r150-session-cancel.test.mjs
+# 卡 -99（R151 A4 / D5+D12）：index.mjs 生命周期（_stopped 守卫 / 兜底定时器句柄）单测进 test:unit，故须入库。
+!test/r151-index-lifecycle.test.mjs
+# 卡 -100（R152 A5 / D8+D13）：投影缓存 DSH_HOME 对齐 + dsh-list 异步预取单测进 test:unit，故须入库。
+!test/r152-projcache-dsh-home.test.mjs
+# 卡 -101（R153 A6 / D9+D10+D11）：废弃开关文案 / 迁移幂等 / 诊断日志路径单测进 test:unit，故须入库。
+!test/r153-misc-cleanup.test.mjs
+# 卡 -103（R155 B1 / C1+C2+C4+C5）：声明层对齐（peer/engines/zod/locale）单测进 test:unit，故须入库。
+!test/r155-declaration-alignment.test.mjs
+# 卡 -106（R158 B4 / C7）：cordis 4.2 监听器语义回归（emit 聚合 / 中途注销 / teardown 通道）单测进 test:unit，故须入库。
+!test/r158-cordis42-listener-semantics.test.mjs
+# 卡 -107（R159 B5 / C9）：doctor 会话后端探测（JSONL/SQLite/未知）+ 零副作用单测进 test:unit，故须入库。
+!test/r159-doctor-backend-probe.test.mjs
 # scripts/ 默认忽略；仅放行被 test:unit 引用的迁移工具（发布SOP §A11 例外登记）。
 scripts/*
 !scripts/migrate-archive-to-dsh-native.mjs

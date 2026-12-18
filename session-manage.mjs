@@ -17,6 +17,8 @@ import {
   allSessions,
 } from "./archive-store.mjs";
 import { normalizeExternalSession } from "./import-session.mjs";
+// C6 (卡 -105 / R157): filter by cwd using canonical equality, not `===`.
+import { cwdEquals } from "./lib/cwd-validator.mjs";
 
 /** Format the message history of a session record as a standard envelope. */
 export function toEnvelope(session, opts = {}) {
@@ -113,7 +115,9 @@ export function listManagedSessions(filter = "active", cwd) {
   else if (filter === "archived") out = recs.filter((r) => r.archived === true && r.trashed !== true);
   else if (filter === "trashed") out = recs.filter((r) => r.trashed === true);
   // 'all' 不过滤
-  if (cwd) out = out.filter((r) => r.cwd === cwd);
+  // C6 (R157): the panel passes whatever spelling the UI had; `..` / trailing
+  // slash / symlinked variants used to silently miss the archived session.
+  if (cwd) out = out.filter((r) => cwdEquals(r.cwd, cwd));
   return out.map((r) => ({
     sessionId: r.id,
     title: r.title,

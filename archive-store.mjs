@@ -27,6 +27,11 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, appendFileSync, renameSync, statSync, rmSync } from "node:fs";
 import { join, sep } from "node:path";
+// C6 (卡 -105 / R157): cwd comparisons go through ONE shared helper. The
+// archive directory NAMING rule below stays literal on purpose (changing it
+// would rename historical archives); only lookups and equality checks
+// normalize.
+import { cwdEquals, cwdLookupCandidates } from "./lib/cwd-validator.mjs";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { zstdCompressSync, zstdDecompressSync, constants as zlibConstants } from "node:zlib";
@@ -175,6 +180,246 @@ export function archiveDir(cwd, sessionId) {
 export function archiveLogPath(cwd, sessionId) {
   const name = usesNativeRoot() ? NATIVE_SESSION_LOG_NAME : LEGACY_SESSION_LOG_NAME;
   return join(archiveDir(cwd, sessionId), name);
+}
+
+// ---- Session backend probe (C9 / 卡 -107 / R159) -------------------------
+//
+// dsh 0.3.0-rc.2 仍然默认 JSONL（`session.v4.jsonl.zstd`），但**新增了 opt-in
+// 的 SQLite persistence 后端**（`@deepseek-ai/dsh-session-persistence-sqlite`，
+// 数据库固定落在 `<sessions root>/.segments/sessions.sqlite`）。本插件的归档 /
+// 回收站 / 导出全都按 JSONL 文件读（`readArchivePlaintext`、`scanArchives`），
+// 宿主一旦切到 SQLite，这些功能会**静默失效**：doctor 若只查目录与孤儿，会给出
+// 「一切正常」的假绿灯（CHANGELOG.md:19-23 同型教训）。
+//
+// 这里的探测**只读**：只 stat/readdir 与按行读 profile 配置，不创建、不删除、
+// 不打开数据库（避免在宿主持有 WAL 时留下 -wal/-shm 副作用）。判定口径：
+//   1) `<root>/.segments/` 存在（SQLite 后端独有目录）或其中出现 `*.sqlite` /
+//      `*.db` ⇒ backend=sqlite；
+//   2) 未命中 1，但 profile 配置里启用了 `dsh-session-persistence-sqlite` ⇒
+//      backend=sqlite（宿主下次启动/新会话起就会走 SQLite，提前报警）；
+//   3) 未命中 1/2，且在 `<root>/<project>/<session>/` 下看到 `session*.jsonl*`
+//      ⇒ backend=jsonl（pass）；
+//   4) 都看不到（目录不存在 / 空 / 不可读）⇒ backend=unknown，**判「未知」
+//      不判「正常」**（任务卡停下情形 ①）。
+//
+// 私根模式（`DSH_ACP_ARCHIVE_IN_MAIN=0`）下本插件读写自己的
+// `dsh-acp-archives/`，宿主后端不影响归档读侧 ⇒ 检查不适用（skip），
+// 但仍把探测结果放进 evidence 供人工核对。
+
+/** 会话后端类型（探测结果，不是配置项）。 */
+export const SESSION_BACKEND = Object.freeze({
+  JSONL: "jsonl",
+  SQLITE: "sqlite",
+  UNKNOWN: "unknown",
+});
+
+/** 稳定码：JSONL（正常）/ 非 JSONL（会毁归档）/ 未能取证 / 私根不适用。 */
+export const ARCHIVE_BACKEND_JSONL = "ARCHIVE_BACKEND_JSONL";
+export const ARCHIVE_BACKEND_UNSUPPORTED = "ARCHIVE_UNSUPPORTED_BACKEND";
+export const ARCHIVE_BACKEND_UNVERIFIED = "ARCHIVE_BACKEND_UNVERIFIED";
+export const ARCHIVE_BACKEND_NOT_APPLICABLE = "ARCHIVE_BACKEND_NOT_APPLICABLE";
+
+/** 单个 JSONL 会话日志文件名（原生 v4 zstd / 旧未压缩 / 任意 vN）。 */
+const JSONL_LOG_RE = /^session(\.v\d+)?\.jsonl(\.zstd)?$/;
+/** SQLite 数据库文件（JetBrains 无关；只认 .sqlite/.db 及 WAL/SHM 伙伴）。 */
+const SQLITE_FILE_RE = /\.(sqlite|db)(-wal|-shm)?$/i;
+/** 最多扫多少个项目目录 / 会话目录（doctor 必须快，探测不需要穷举）。 */
+const BACKEND_SCAN_PROJECTS = 200;
+const BACKEND_SCAN_SESSIONS = 200;
+
+const _exists = (p) => { try { return existsSync(p); } catch { return false; } };
+const _readdirSafe = (p) => { try { return readdirSync(p); } catch { return null; } };
+
+/**
+ * 在 `<root>/.segments/` 里找 SQLite 后端的物证。
+ * @returns {string|null} 命中的数据库文件（或 `.segments` 目录本身）
+ */
+function findSqliteMarker(root) {
+  const segDir = join(root, ".segments");
+  if (!_exists(segDir)) return null;
+  const entries = _readdirSafe(segDir);
+  if (entries) {
+    for (const name of entries) {
+      if (SQLITE_FILE_RE.test(name)) return join(segDir, name);
+    }
+  }
+  // `.segments/` 只有 SQLite 后端会建（JSONL 后端用 `<root>/<project>/<session>/`）。
+  return segDir;
+}
+
+/**
+ * 本插件实际会碰到的 profile：`headless`（适配器 spawn 的运行体）与 `web`
+ * （插件宿主），外加显式的 `DSH_PROFILE`。
+ *
+ * 只看这些 profile 是为了避免「装了 sqlite 但没启用的 profile」造成假红；
+ * 其它 profile 真的切了后端时，磁盘上会先出现 `.segments/` 物证，仍能命中。
+ */
+function relevantProfiles(env) {
+  const set = new Set(["headless", "web"]);
+  if (env.DSH_PROFILE) set.add(env.DSH_PROFILE);
+  return set;
+}
+
+/**
+ * 在 `<home>/profiles/<name>/cordis.yml` 与 `cordis.patch.yml` 里找**启用中**的
+ * SQLite persistence 提供者。
+ *
+ * 只做逐行字符串匹配（不引入 YAML 依赖，与 `diagnoseHeadlessProfile` 同口径）。
+ * 关键点：`disabled: true` 必须出现在**同一条列表项**里才算禁用 —— 大窗口匹配会
+ * 把「上一项 JSONL provider 的 disabled」误判成「本项被禁用」（实测踩过）。故
+ * 先按缩进切出包含该 `name:` 行的列表项，再在项内找 disabled。
+ *
+ * @returns {string[]} 命中的配置文件路径
+ */
+function findSqliteProviderConfigs(home, env) {
+  const profilesDir = join(home, "profiles");
+  const wanted = relevantProfiles(env);
+  const hits = [];
+  for (const profile of wanted) {
+    if (!profile || profile.startsWith(".") || profile.includes("/")) continue;
+    for (const file of ["cordis.patch.yml", "cordis.yml"]) {
+      const p = join(profilesDir, profile, file);
+      let text;
+      try { text = readFileSync(p, "utf8"); } catch { continue; }
+      const lines = text.split("\n").map((l) => l.replace(/(^|\s)#.*$/, ""));
+      for (let i = 0; i < lines.length; i++) {
+        if (!/dsh-session-persistence-sqlite/.test(lines[i])) continue;
+        if (!/name\s*:/.test(lines[i])) continue;
+        if (/disabled\s*:\s*true/.test(listItemAround(lines, i))) continue;
+        hits.push(p);
+        break;
+      }
+    }
+  }
+  return hits;
+}
+
+const _indent = (line) => (line.match(/^ */) ?? [""])[0].length;
+const _isListItem = (line) => /^\s*-\s/.test(line);
+
+/**
+ * 取出包含 `lines[idx]` 的那条 YAML 列表项（按缩进边界）。
+ * 没有列表项包裹时退回 `lines[idx]` 本身。
+ */
+function listItemAround(lines, idx) {
+  const indent = _indent(lines[idx]);
+  let start = idx;
+  while (start > 0) {
+    const prev = lines[start - 1];
+    if (_isListItem(prev) && _indent(prev) <= indent) break;
+    start--;
+  }
+  const itemIndent = _isListItem(lines[start]) ? _indent(lines[start]) : indent;
+  let end = idx + 1;
+  while (end < lines.length) {
+    if (_isListItem(lines[end]) && _indent(lines[end]) <= itemIndent) break;
+    end++;
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+/**
+ * 在 `<root>/<project>/<session>/` 里找一个 JSONL 会话日志（判定 JSONL 后端）。
+ * @returns {string|null} 命中的日志文件路径
+ */
+function findJsonlMarker(root) {
+  const projects = _readdirSafe(root);
+  if (!projects) return null;
+  let scannedProjects = 0;
+  for (const project of projects) {
+    if (++scannedProjects > BACKEND_SCAN_PROJECTS) break;
+    if (project.startsWith(".")) continue;
+    const projectDir = join(root, project);
+    try { if (!statSync(projectDir).isDirectory()) continue; } catch { continue; }
+    const sessions = _readdirSafe(projectDir);
+    if (!sessions) continue;
+    let scannedSessions = 0;
+    for (const session of sessions) {
+      if (++scannedSessions > BACKEND_SCAN_SESSIONS) break;
+      const sessionDir = join(projectDir, session);
+      const files = _readdirSafe(sessionDir);
+      if (!files) continue;
+      const log = files.find((f) => JSONL_LOG_RE.test(f));
+      if (log) return join(sessionDir, log);
+    }
+  }
+  return null;
+}
+
+/**
+ * 只读探测宿主当前的 Session 持久化后端（JSONL / SQLite / 未知）。
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.dshHome]  DSH_HOME（默认 `dshHome()`，含 env 覆盖）
+ * @param {string} [opts.sessionsRoot] 会话根（默认 `<dshHome>/sessions`）
+ * @param {object} [opts.env]      读取私根开关用的环境（默认 process.env）
+ * @returns {{
+ *   backend: "jsonl"|"sqlite"|"unknown",
+ *   code: string,
+ *   status: "pass"|"fail"|"unknown"|"skip",
+ *   applies: boolean,
+ *   root: string,
+ *   evidence: string|null,
+ *   detail: string,
+ * }}
+ */
+export function detectSessionBackend(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.dshHome ?? dshHome();
+  const root = opts.sessionsRoot ?? join(home, "sessions");
+  const privateRoot = env.DSH_ACP_ARCHIVE_IN_MAIN === "0";
+
+  const sqliteMarker = findSqliteMarker(root);
+  if (sqliteMarker) {
+    return {
+      backend: SESSION_BACKEND.SQLITE,
+      code: privateRoot ? ARCHIVE_BACKEND_NOT_APPLICABLE : ARCHIVE_BACKEND_UNSUPPORTED,
+      status: privateRoot ? "skip" : "fail",
+      applies: !privateRoot,
+      root,
+      evidence: sqliteMarker,
+      detail: "宿主会话后端是 SQLite（<sessions>/.segments/sessions.sqlite）",
+    };
+  }
+
+  const configHits = findSqliteProviderConfigs(home, env);
+  if (configHits.length) {
+    return {
+      backend: SESSION_BACKEND.SQLITE,
+      code: privateRoot ? ARCHIVE_BACKEND_NOT_APPLICABLE : ARCHIVE_BACKEND_UNSUPPORTED,
+      status: privateRoot ? "skip" : "fail",
+      applies: !privateRoot,
+      root,
+      evidence: configHits[0],
+      detail: "profile 配置启用了 dsh-session-persistence-sqlite（下次启动起生效）",
+    };
+  }
+
+  const jsonlMarker = findJsonlMarker(root);
+  if (jsonlMarker) {
+    return {
+      backend: SESSION_BACKEND.JSONL,
+      code: privateRoot ? ARCHIVE_BACKEND_NOT_APPLICABLE : ARCHIVE_BACKEND_JSONL,
+      status: "pass",
+      applies: !privateRoot,
+      root,
+      evidence: jsonlMarker,
+      detail: "会话以 JSONL 文件持久化（session.v<N>.jsonl[.zstd]）",
+    };
+  }
+
+  // 看不到任何物证：判「未知」，绝不判「正常」。
+  return {
+    backend: SESSION_BACKEND.UNKNOWN,
+    code: privateRoot ? ARCHIVE_BACKEND_NOT_APPLICABLE : ARCHIVE_BACKEND_UNVERIFIED,
+    status: privateRoot ? "skip" : "unknown",
+    applies: !privateRoot,
+    root,
+    evidence: _exists(root) ? root : null,
+    detail: _exists(root)
+      ? "sessions 目录存在，但既没有 JSONL 会话也没有 SQLite 物证"
+      : "sessions 目录不存在或不可读，无法判定后端类型",
+  };
 }
 
 // ---- Durable ACP session index ------------------------------------------
@@ -407,7 +652,12 @@ export function moveSession(sessionId, newCwd) {
   if (!rec) return undefined;
   if (typeof newCwd !== "string" || !newCwd.trim()) return undefined;
   const oldCwd = rec.cwd;
-  if (oldCwd === newCwd) return rec;
+  // C6 (R157): `===` treated `/a/b`, `/a/b/` and `/a/b/../b` as three different
+  // workspaces, so a "move" to an equivalent spelling relocated the archive dir
+  // (and, worse, split one workspace into two project directories). Compare
+  // canonically; on equal spellings return the record untouched — the on-disk
+  // naming stays verbatim, so nothing needs to move.
+  if (cwdEquals(oldCwd, newCwd)) return rec;
   // Move the on-disk archive dir from <enc(oldCwd)> to <enc(newCwd)>.
   const oldDir = archiveDir(oldCwd, rec.archive ?? rec.id);
   const newDir = archiveDir(newCwd, rec.archive ?? rec.id);
@@ -452,7 +702,9 @@ function rewriteNativeArchiveCwd(dirPath, newCwd) {
   let header;
   try { header = JSON.parse(lines[0]); } catch { return; }
   if (!header || header.type !== "session") return;
-  if (header.cwd === newCwd) return;
+  // C6 (R157): an equivalent spelling must not trigger a rewrite (the header is
+  // compared against dsh's native reader, which also normalizes).
+  if (cwdEquals(header.cwd, newCwd)) return;
   header.cwd = newCwd;
   const headerFrame = compressZstdFrame(`${JSON.stringify(header)}\n`);
   const bodyFrame = compressZstdFrame(lines.slice(1).map((l) => `${l}\n`).join(""));
@@ -531,15 +783,25 @@ export function deleteSession(sessionId) {
     // 旧 `encodeWorkspace()`），会话目录名也不同（原生 `nativeEncodeSegment()`，
     // 旧原样）。故两个 root 各按自己的方案各算一遍路径。
     const archiveId = rec.archive ?? rec.id;
-    const candidates = [
-      // 旧私有根（旧键名方案 + 原样目录名）。
-      join(dshHome(), "dsh-acp-archives", encodeWorkspace(rec.cwd), archiveId),
-      // 原生根（原生键名方案 + 转义目录名）。
-      join(dshHome(), "sessions", nativeProjectKey(rec.cwd), nativeEncodeSegment(archiveId)),
-      // 原生根里也可能残留旧键名方案写的目录（历史 `DSH_ACP_ARCHIVE_IN_MAIN=1`
-      // 的产物），一并清掉。
-      join(dshHome(), "sessions", encodeWorkspace(rec.cwd), archiveId),
-    ];
+    // C6 (R157): scanArchives() now merges every equivalent cwd spelling, and a
+    // session's own directory can therefore live under any of them. Deleting
+    // only the spelling in `rec.cwd` would leave the archive visible on the
+    // next list (scan finds it by another spelling) — a resurrection bug the
+    // multi-spelling scan would otherwise introduce. Every candidate denotes
+    // the same directory, and the session subdir name is this record's own
+    // archive id, so no other session's data is touched.
+    const candidates = [];
+    for (const spelling of cwdLookupCandidates(rec.cwd)) {
+      candidates.push(
+        // 旧私有根（旧键名方案 + 原样目录名）。
+        join(dshHome(), "dsh-acp-archives", encodeWorkspace(spelling), archiveId),
+        // 原生根（原生键名方案 + 转义目录名）。
+        join(dshHome(), "sessions", nativeProjectKey(spelling), nativeEncodeSegment(archiveId)),
+        // 原生根里也可能残留旧键名方案写的目录（历史 `DSH_ACP_ARCHIVE_IN_MAIN=1`
+        // 的产物），一并清掉。
+        join(dshHome(), "sessions", encodeWorkspace(spelling), archiveId),
+      );
+    }
     for (const target of candidates) {
       try {
         rmSync(target, { recursive: true, force: true });
@@ -885,22 +1147,46 @@ export function appendArchiveEvent(rec, role, text) {
  *
  * 兼容：私根回退模式（`DSH_ACP_ARCHIVE_IN_MAIN=0`）下扫私根；否则扫原生根。
  * 旧私有根的**存量**目录由迁移工具负责 copy 进原生根（只 copy 不 move）。
+ *
+ * C6（卡 -105 / R157）：项目层目录名按**字面 cwd** 编码（`nativeProjectKey` /
+ * `encodeWorkspace`），而调用方传入的 cwd 可能写成 `…/a/../b`、带尾斜杠或走
+ * 软链。故这里按 {@link cwdLookupCandidates} 枚举等价写法，逐个找存在的项目
+ * 目录并合并结果 —— 命名规则本身**不动**（否则历史归档要改名）。
  */
 export function scanArchives(cwd) {
-  const base = archiveWorkspaceDir(cwd);
-  if (!existsSync(base)) return [];
   const idx = loadIndex();
   const known = new Set(Object.values(idx.sessions).map((s) => s.id));
-  const out = [];
-  let entries = [];
-  try {
-    entries = readdirSync(base);
-  } catch { /* ignore */ }
 
   const byDir = new Map();
   for (const rec of Object.values(idx.sessions)) {
     byDir.set(rec.archive ?? rec.id, rec);
   }
+
+  const out = [];
+  const seenIds = new Set();
+  for (const candidate of cwdLookupCandidates(cwd)) {
+    const base = archiveWorkspaceDir(candidate);
+    if (!existsSync(base)) continue;
+    for (const found of scanProjectDir(base, byDir)) {
+      if (!known.has(found.id) && !seenIds.has(found.id)) {
+        seenIds.add(found.id);
+        out.push({ id: found.id, title: found.title, cwd });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 扫一个**项目层目录**（`<root>/<encoded-cwd>/`）下的会话子目录。
+ * 返回索引里没有的 `{id,title}`；`dir → record` 反查表由调用方给出。
+ */
+function scanProjectDir(base, byDir) {
+  const out = [];
+  let entries = [];
+  try {
+    entries = readdirSync(base);
+  } catch { return out; }
 
   for (const dir of entries) {
     const dirPath = join(base, dir);
@@ -928,9 +1214,7 @@ export function scanArchives(cwd) {
         } catch { /* keep dir name */ }
       }
     } catch { /* ignore */ }
-    if (!known.has(candidateId)) {
-      out.push({ id: candidateId, title, cwd });
-    }
+    out.push({ id: candidateId, title });
   }
   return out;
 }

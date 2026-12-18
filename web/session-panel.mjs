@@ -71,10 +71,9 @@ import {
   trashSession,
   manageMoveSession,
 } from "../session-manage.mjs";
-import { readFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { homedir } from "node:os";
-import { deleteSession } from "../archive-store.mjs";
+import { deleteSession, dshHome } from "../archive-store.mjs";
 import {
   discoverObsidianSessions,
   importObsidianSession,
@@ -131,42 +130,143 @@ function summarizeDshHeader(h) {
 // 会话日志是 zstd 压缩（session.v4.jsonl.zstd），逐个解压极贵：真机 1103 个会话 /
 // 153MB 时该路由 >10 分钟不返回 → 侧栏面板永远停在「加载中…」。
 // 现在分两路取数：
-//   * 标题 → 读 dsh 自己的投影缓存（~/.dsh/storages/session_projcache，单文件小 JSON，
-//     全量约 0.2s），不再解压事件日志；
+//   * 标题 → 读 dsh 自己的投影缓存（`<DSH_HOME>/storages/session_projcache/sessions`，
+//     单文件小 JSON），不再解压事件日志；路径随 `DSH_HOME` 走（D8），读取改异步并发
+//     预取（D13），单次请求不再同步阻塞事件循环数百毫秒；
 //   * turns/summary（需完整事件日志）→ 加**时间预算 + 条数上限**双闸，超限即返回
 //     header-only 记录（这两个字段本就只是可选展示，缺失不影响列表 / 打开 / 复制 ID）。
 const DSH_LIST_DETAIL_BUDGET_MS = Number(process.env.DSH_ACP_DLIST_DETAIL_BUDGET_MS) || 3000;
 const DSH_LIST_DETAIL_MAX = Number(process.env.DSH_ACP_DLIST_DETAIL_MAX) || 150;
-const DSH_PROJ_TITLE_DIR = join(homedir(), ".dsh", "storages", "session_projcache", "sessions");
 const DSH_PROJ_TITLE_TTL_MS = 30_000;
+/** 投影缓存预取的并发上限（D13）：一次性并发 32 个 readFile，避免 840+ 文件逐个串行拖长耗时，也避免无上限打开文件。 */
+const DSH_PROJ_PREFETCH_CONCURRENCY = 32;
 const _UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const _projTitleMemo = new Map();
 
-/** 从 dsh 投影缓存读会话元数据：标题（`record.rows.title.val`）与最近提问时间
- *  （`record.rows.sessionListMetadata.val.lastPromptAt`，回退 `identity.createdAt`）。
- *  投影缓存由 dsh 自己维护，单个文件很小，全量读也只需百毫秒级。
- *  结果带 30s TTL 记忆化：既避开每次刷新全量读盘，又不至于长期压住新会话的标题变化。 */
-function readProjectedSessionMeta(sessionId) {
+/** 诊断日志开关：`DSH_ACP_VERBOSE=1` 时把「投影缓存降级」打到 stderr（绝不写 stdout——
+ *  ACP 通道独占 stdout）。不设时保持完全静默，行为与旧版一致。 */
+function panelVerboseEnabled() {
+  return process.env.DSH_ACP_VERBOSE === "1";
+}
+function panelLog(...args) {
+  if (!panelVerboseEnabled()) return;
+  try { console.error("[dsh-acp panel]", ...args); } catch { /* 日志失败不影响面板 */ }
+}
+
+/** 投影缓存目录。**必须随 `DSH_HOME` 走**（多 profile / 隔离测试的常见做法）：
+ *  路径口径复用 archive-store 的 `dshHome()`，不在本文件重写一份。
+ *  写成函数而不是模块级常量：测试/宿主在 import 之后才设 `DSH_HOME` 也能生效。 */
+export function projectedSessionMetaDir() {
+  return join(dshHome(), "storages", "session_projcache", "sessions");
+}
+
+/** 从会话 ID 中抽 uuid（投影缓存文件名是 `session-<uuid>.json`）；非 uuid 返回 ""。 */
+function projectedUuid(sessionId) {
   const m = _UUID_RE.exec(String(sessionId || ""));
-  if (!m) return { title: "", lastPromptAt: 0 };
-  const uuid = m[0].toLowerCase();
+  return m ? m[0].toLowerCase() : "";
+}
+
+/** 「缓存目录不存在」这个降级**每个目录每个 TTL 窗口只打一行**：否则每次刷新都刷屏。 */
+const _dirMissingLoggedAt = new Map();
+function logMissingCacheDirOnce(dir) {
+  if (!panelVerboseEnabled()) return;
   const now = Date.now();
-  const hit = _projTitleMemo.get(uuid);
-  if (hit && (now - hit.t) < DSH_PROJ_TITLE_TTL_MS) return hit.v;
+  const last = _dirMissingLoggedAt.get(dir) || 0;
+  if (now - last < DSH_PROJ_TITLE_TTL_MS) return;
+  _dirMissingLoggedAt.set(dir, now);
+  panelLog(`投影缓存目录不存在（DSH_HOME 下无 session_projcache）：${dir} —— ` +
+    `本次列表的标题/最近提问时间将降级为空；若用了自定义 DSH_HOME，请确认 dsh 也跑在同一 DSH_HOME 下`);
+}
+
+/** 读单个投影缓存文件（D13：异步，不阻塞事件循环）。任何失败都返回空元数据，不抛。
+ *  「文件不存在」= 该会话还没有投影缓存（新会话常见，属正常，不报）；
+ *  「文件在但字段缺失 / 坏 JSON / 读失败」= 解析降级，交给调用方在 VERBOSE 下报——
+ *  否则这类降级永远静默。返回 `issue` 供预取周期汇总，避免 843 个文件刷 191 行。 */
+async function readProjectedMetaFile(dir, uuid) {
   const meta = { title: "", lastPromptAt: 0 };
+  const file = join(dir, `session-${uuid}.json`);
+  let raw;
   try {
-    const raw = readFileSync(join(DSH_PROJ_TITLE_DIR, `session-${uuid}.json`), "utf8");
-    const rec = JSON.parse(raw)?.record || {};
-    const rows = rec.rows || {};
-    const title = rows.title?.val;
-    if (typeof title === "string") meta.title = title;
-    const lpa = rows.sessionListMetadata?.val?.lastPromptAt;
-    const created = rec.identity?.createdAt;
-    if (typeof lpa === "number" && lpa > 0) meta.lastPromptAt = lpa;
-    else if (typeof created === "number" && created > 0) meta.lastPromptAt = created;
-  } catch { /* 无缓存 / 坏 JSON：空元数据，不阻塞 */ }
-  _projTitleMemo.set(uuid, { v: meta, t: now });
-  return meta;
+    raw = await readFile(file, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { meta, issue: null, file };
+    return { meta, issue: `读取失败：${file}（${(err && err.message) || err}）`, file };
+  }
+  let rec;
+  try {
+    rec = JSON.parse(raw)?.record || {};
+  } catch (err) {
+    return { meta, issue: `JSON 损坏：${file}（${(err && err.message) || err}）`, file };
+  }
+  const rows = rec.rows || {};
+  const title = rows.title?.val;
+  const lpa = rows.sessionListMetadata?.val?.lastPromptAt;
+  const created = rec.identity?.createdAt;
+  if (typeof title === "string" && title) meta.title = title;
+  if (typeof lpa === "number" && lpa > 0) meta.lastPromptAt = lpa;
+  else if (typeof created === "number" && created > 0) meta.lastPromptAt = created;
+  const issue = (!meta.title && !meta.lastPromptAt)
+    ? `字段缺失：${file}（title / lastPromptAt / identity.createdAt 都取不到）`
+    : null;
+  return { meta, issue, file };
+}
+
+/** 并发预取一批会话的投影缓存元数据（并发上限 32），结果写入 30s TTL 记忆表。
+ *  D13 的修法：原实现是在 `for (const h of headers)` 里逐条 `readFileSync`——本机 843 个
+ *  文件 / 30 MB 时一次冷读阻塞事件循环约 300ms，30s TTL 到点后周期性重演。
+ *  现在改成「先并发异步预取，再在循环里同步查表」：调用方的同步使用方式不变。 */
+export async function prefetchProjectedSessionMeta(sessionIds) {
+  const dir = projectedSessionMetaDir();
+  const now = Date.now();
+  const targets = [];
+  const seen = new Set();
+  for (const id of Array.isArray(sessionIds) ? sessionIds : []) {
+    const uuid = projectedUuid(id);
+    if (!uuid || seen.has(uuid)) continue;
+    seen.add(uuid);
+    const hit = _projTitleMemo.get(uuid);
+    // 记忆命中要求**同一目录**：DSH_HOME 变了不能拿旧 DSH_HOME 的缓存顶替。
+    if (hit && hit.dir === dir && (now - hit.t) < DSH_PROJ_TITLE_TTL_MS) continue;
+    targets.push(uuid);
+  }
+  if (!targets.length) return;
+  // 目录本身是否存在，与「文件在但字段缺失」是两类降级，分开报。
+  try {
+    const st = await stat(dir);
+    if (!st.isDirectory()) logMissingCacheDirOnce(dir);
+  } catch {
+    logMissingCacheDirOnce(dir);
+  }
+  let next = 0;
+  const issues = [];
+  const worker = async () => {
+    while (next < targets.length) {
+      const uuid = targets[next++];
+      const { meta, issue } = await readProjectedMetaFile(dir, uuid);
+      if (issue) issues.push(issue);
+      _projTitleMemo.set(uuid, { v: meta, t: Date.now(), dir });
+    }
+  };
+  const workers = Math.min(DSH_PROJ_PREFETCH_CONCURRENCY, targets.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+  // 「有该会话但字段缺失 / 坏 JSON」类降级：逐条报前 5 条 + 一行汇总（真机 843 个文件里
+  // 191 个没有标题，逐条报会刷屏；但一行都不报会让降级永远静默）。
+  if (issues.length) {
+    for (const line of issues.slice(0, 5)) panelLog(`投影缓存降级：${line} —— 该会话的标题/排序将降级`);
+    if (issues.length > 5) panelLog(`投影缓存降级：另有 ${issues.length - 5} 个会话同类降级（本次共 ${issues.length} 个）`);
+  }
+}
+
+/** 同步查表：返回预取好的元数据（未预取 / 已过期 → 空元数据）。
+ *  调用方在 `for` 循环里逐条用，保持原同步语义；预取由 {@link prefetchProjectedSessionMeta} 负责。 */
+export function readProjectedSessionMeta(sessionId) {
+  const uuid = projectedUuid(sessionId);
+  if (!uuid) return { title: "", lastPromptAt: 0 };
+  const hit = _projTitleMemo.get(uuid);
+  if (!hit) return { title: "", lastPromptAt: 0 };
+  if (hit.dir !== projectedSessionMetaDir()) return { title: "", lastPromptAt: 0 };
+  if ((Date.now() - hit.t) >= DSH_PROJ_TITLE_TTL_MS) return { title: "", lastPromptAt: 0 };
+  return hit.v;
 }
 
 /** 读 dsh 原生会话的「对话轮数 + 概要」，用于「会话」合并列表展示（有则显、无则占位）。
@@ -509,6 +609,13 @@ export function registerSessionPanelRoutes(ctx, ws) {
           return;
         }
         const headers = await sp.list();
+        // D13：先并发异步预取投影缓存（上限 32），再在下面的同步循环里查表——
+        // 循环里逐条 `readFileSync` 会在 840+ 文件时阻塞事件循环约 300ms。
+        await prefetchProjectedSessionMeta(
+          (Array.isArray(headers) ? headers : [])
+            .map((h) => summarizeDshHeader(h)?.sessionId)
+            .filter(Boolean),
+        );
         const sessions = [];
         for (const h of (Array.isArray(headers) ? headers : [])) {
           const rec = summarizeDshHeader(h);
